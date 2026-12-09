@@ -1,0 +1,93 @@
+import json
+import time
+
+import pytest
+
+from app import config, store
+from app.browser import filename_from_response, find_download_url, is_login_url
+
+
+@pytest.mark.parametrize("url,item_id", [
+    ("https://elements.envato.com/drone-flight-over-city-at-night-ABCD123", "ABCD123"),
+    ("elements.envato.com/corporate-intro-XY7Z9QW/", "XY7Z9QW"),
+    ("https://elements.envato.com/upbeat-corporate-music-L8KQ2VN?ref=x#y", "L8KQ2VN"),
+])
+def test_parse_item_url(url, item_id):
+    got_id, canonical = store.parse_item_url(url)
+    assert got_id == item_id
+    assert canonical.startswith("https://elements.envato.com/") and canonical.endswith(item_id)
+
+
+@pytest.mark.parametrize("url", [
+    "https://evil.example.com/item-ABCD123",
+    "https://elements.envato.com.evil.com/item-ABCD123",
+    "https://elements.envato.com/stock-video",
+    "",
+])
+def test_parse_item_url_rejects(url):
+    with pytest.raises(store.InvalidItem):
+        store.parse_item_url(url)
+
+
+def test_safe_filename():
+    assert store.safe_filename("../../etc/passwd") == "passwd"
+    assert store.safe_filename("my clip (4K).mp4") == "my clip _4K_.mp4"
+    assert store.safe_filename("") == "download"
+
+
+def test_sign_and_verify():
+    exp = int(time.time()) + 60
+    sig = store.sign("ABC1234", "a.zip", exp)
+    assert store.verify("ABC1234", "a.zip", exp, sig)
+    assert not store.verify("ABC1234", "b.zip", exp, sig)
+    assert not store.verify("ABC1234", "a.zip", exp + 1, sig)
+    old = int(time.time()) - 1
+    assert not store.verify("ABC1234", "a.zip", old, store.sign("ABC1234", "a.zip", old))
+
+
+def test_quota(monkeypatch):
+    monkeypatch.setattr(config, "MAX_DOWNLOADS_PER_DAY", 2)
+    from datetime import datetime, timezone
+    now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    store.log_download({"at": "2020-01-01T00:00:00+00:00", "item_id": "OLD0001"})
+    store.log_download({"at": now, "item_id": "A000001"})
+    store.check_quota()
+    store.log_download({"at": now, "item_id": "A000002"})
+    assert store.downloads_today() == 2
+    with pytest.raises(store.Throttled):
+        store.check_quota()
+    assert [e["item_id"] for e in store.recent_log(2)] == ["A000002", "A000001"]
+
+
+def test_cached_and_cleanup(monkeypatch):
+    d = store.item_dir("ABC1234")
+    d.mkdir(parents=True)
+    (d / "x.zip").write_bytes(b"data")
+    store.save_meta({"item_id": "ABC1234", "filename": "x.zip", "downloaded_at": "2026-01-01"})
+    assert store.cached("ABC1234")["filename"] == "x.zip"
+    assert [m["item_id"] for m in store.list_files()] == ["ABC1234"]
+    monkeypatch.setattr(config, "FILE_TTL_HOURS", 1)
+    assert store.cleanup() == 0
+    import os
+    os.utime(d, (time.time() - 7200, time.time() - 7200))
+    assert store.cleanup() == 1
+    assert store.cached("ABC1234") is None
+
+
+def test_find_download_url():
+    body = {"data": {"attributes": {"downloadUrl": "https://cdn.example.com/f.zip?sig=1"}}}
+    assert find_download_url(body) == "https://cdn.example.com/f.zip?sig=1"
+    assert find_download_url({"data": [{"id": 1, "url": "https://x/y.mp4"}]}) == "https://x/y.mp4"
+    assert find_download_url({"data": {"previewUrl": "https://x"}}) is None
+
+
+def test_filename_from_response():
+    assert filename_from_response({"content-disposition": 'attachment; filename="clip.mp4"'}, "https://x/a") == "clip.mp4"
+    assert filename_from_response({"content-disposition": "attachment; filename*=UTF-8''my%20clip.zip"}, "https://x/a") == "my clip.zip"
+    assert filename_from_response({}, "https://cdn.x/path/file%20name.zip?sig=1") == "file name.zip"
+
+
+def test_is_login_url():
+    assert is_login_url("https://account.envato.com/sign_in?to=elements")
+    assert is_login_url("https://elements.envato.com/sign-in")
+    assert not is_login_url("https://elements.envato.com/account/downloads")

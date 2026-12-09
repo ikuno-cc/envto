@@ -1,0 +1,346 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Elements Downloader</title>
+<style>
+  :root { --bg:#0f1115; --panel:#171a21; --border:#2a2f3a; --text:#e6e8ee; --muted:#8b93a7; --accent:#82b440; --danger:#e5484d; }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 14px/1.45 system-ui, -apple-system, Segoe UI, sans-serif; background: var(--bg); color: var(--text); }
+  header { display: flex; align-items: center; gap: 12px; padding: 14px 20px; border-bottom: 1px solid var(--border); }
+  header h1 { font-size: 16px; margin: 0; flex: 1; }
+  main { max-width: 1200px; margin: 0 auto; padding: 20px; display: grid; gap: 20px; }
+  section { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 16px; }
+  section h2 { font-size: 14px; margin: 0 0 12px; color: var(--muted); font-weight: 600; text-transform: uppercase; letter-spacing: .04em; }
+  input, select, button { font: inherit; color: var(--text); background: #0c0e12; border: 1px solid var(--border); border-radius: 6px; padding: 7px 10px; }
+  button { cursor: pointer; background: #222733; }
+  button:hover { border-color: var(--muted); }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #0b0d10; font-weight: 600; }
+  button.sm { padding: 4px 8px; font-size: 12px; }
+  button.danger { color: var(--danger); }
+  button:disabled { opacity: .5; cursor: progress; }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  .row input.grow { flex: 1; min-width: 220px; }
+  .pill { font-size: 12px; padding: 3px 9px; border-radius: 999px; border: 1px solid var(--border); color: var(--muted); }
+  .pill.ok { color: var(--accent); border-color: var(--accent); }
+  .pill.bad { color: var(--danger); border-color: var(--danger); }
+  .muted { color: var(--muted); font-size: 12px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 12px; margin-top: 12px; }
+  .card { border: 1px solid var(--border); border-radius: 8px; overflow: hidden; display: flex; flex-direction: column; }
+  .card img { width: 100%; aspect-ratio: 16/10; object-fit: cover; background: #000; }
+  .card .body { padding: 8px 10px; display: grid; gap: 6px; flex: 1; }
+  .card .title { font-size: 13px; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+  table { width: 100%; border-collapse: collapse; }
+  td, th { text-align: left; padding: 7px 6px; border-bottom: 1px solid var(--border); font-size: 13px; vertical-align: middle; }
+  th { color: var(--muted); font-weight: 500; }
+  a { color: #9cc7ff; }
+  dialog { background: var(--panel); color: var(--text); border: 1px solid var(--border); border-radius: 10px; padding: 0; }
+  dialog::backdrop { background: rgba(0,0,0,.6); }
+  dialog.rb { width: min(1320px, calc(100vw - 32px)); }
+  .rb-bar { display: flex; gap: 6px; align-items: center; padding: 10px 12px; border-bottom: 1px solid var(--border); }
+  .rb-bar input { flex: 1; min-width: 0; }
+  .rb-status { font-size: 12px; color: var(--muted); white-space: nowrap; }
+  .rb-hint { font-size: 12px; color: var(--muted); padding: 6px 12px; }
+  .rb-view { background: #000; line-height: 0; }
+  .rb-view img { width: 100%; aspect-ratio: 1280 / 800; outline: none; user-select: none; }
+  .rb-view img:focus { box-shadow: inset 0 0 0 2px var(--accent); }
+  textarea { font: inherit; color: var(--text); background: #0c0e12; border: 1px solid var(--border); border-radius: 6px; padding: 8px 10px; width: 100%; min-height: 70px; resize: vertical; }
+  .review { margin-top: 14px; display: grid; gap: 10px; }
+  .review .pick { border: 1px solid var(--border); border-radius: 8px; padding: 12px; display: grid; gap: 6px; }
+  .review ul { margin: 0; padding-left: 18px; }
+  .score { font-weight: 700; color: var(--accent); }
+  .concern { color: #f0b35a; }
+  .alt { font-size: 13px; padding: 6px 0; border-top: 1px solid var(--border); }
+  .spinner { display: inline-block; width: 12px; height: 12px; border: 2px solid var(--muted); border-top-color: transparent; border-radius: 50%; animation: spin 1s linear infinite; vertical-align: -2px; margin-right: 6px; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  .toast { position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%); background: #222733; border: 1px solid var(--border); padding: 10px 16px; border-radius: 8px; opacity: 0; transition: opacity .2s; pointer-events: none; max-width: 90vw; }
+  .toast.show { opacity: 1; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Elements Downloader</h1>
+  <span class="pill" id="login-pill">Account: unknown</span>
+  <span class="muted" id="quota"></span>
+  <button class="sm" id="btn-check">Check sign-in</button>
+  <button class="sm primary" id="btn-login">Sign in</button>
+</header>
+<main>
+  <section>
+    <h2>Ask the agent</h2>
+    <form id="agent-form" style="display:grid; gap:8px">
+      <textarea id="brief" placeholder="Describe what you need, e.g. Aerial drone shot of a city skyline at night, 4K, slow camera move, no text or logos. For a tech conference opener." required></textarea>
+      <div class="row">
+        <select id="agent-type"></select>
+        <input id="agent-project" placeholder="Project name">
+        <label class="muted"><input type="checkbox" id="agent-review-only"> Review only (don't download)</label>
+        <button class="primary" id="agent-btn" style="margin-left:auto">Find &amp; review</button>
+      </div>
+    </form>
+    <div class="muted" id="agent-status" style="margin-top:8px"></div>
+    <div class="review" id="agent-result"></div>
+  </section>
+
+  <section>
+    <h2>Download by link</h2>
+    <form class="row" id="dl-form">
+      <input class="grow" id="dl-url" placeholder="https://elements.envato.com/…-ABCD123" required>
+      <input id="dl-project" placeholder="Project name">
+      <button class="primary" id="dl-btn">Download</button>
+    </form>
+    <div class="muted" id="dl-result" style="margin-top:8px"></div>
+  </section>
+
+  <section>
+    <h2>Search</h2>
+    <form class="row" id="search-form">
+      <input class="grow" id="q" placeholder="e.g. drone city night" required>
+      <select id="type"></select>
+      <button id="search-btn">Search</button>
+    </form>
+    <div class="grid" id="results"></div>
+    <div class="row" style="margin-top:12px; display:none" id="pager">
+      <button class="sm" id="prev">← Prev</button><span class="muted" id="pageno"></span><button class="sm" id="next">Next →</button>
+    </div>
+  </section>
+
+  <section>
+    <h2>Stored files</h2>
+    <table><thead><tr><th>File</th><th>Size</th><th>Project</th><th>Downloaded</th><th></th></tr></thead><tbody id="files"></tbody></table>
+    <div class="muted" id="files-empty" style="margin-top:8px">Nothing stored yet.</div>
+  </section>
+</main>
+
+<dialog id="rb-dlg" class="rb">
+  <div class="rb-bar">
+    <button class="sm" id="rb-back" title="Back">←</button>
+    <button class="sm" id="rb-reload" title="Reload">⟳</button>
+    <input id="rb-url" spellcheck="false">
+    <button class="sm" id="rb-go">Go</button>
+    <span class="rb-status" id="rb-status">starting…</span>
+    <button class="sm primary" id="rb-done">Done</button>
+  </div>
+  <div class="rb-hint">Sign in to your Envato account as usual. Click the page before typing; paste with Ctrl+V. If a "verify you are human" check appears, complete it yourself.</div>
+  <div class="rb-view"><img id="rb-img" tabindex="0" alt="" draggable="false"></div>
+</dialog>
+
+<div class="toast" id="toast"></div>
+
+<script>
+const $ = s => document.querySelector(s);
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+let toastTimer;
+function toast(msg) { const t = $("#toast"); t.textContent = msg; t.classList.add("show"); clearTimeout(toastTimer); toastTimer = setTimeout(() => t.classList.remove("show"), 4500); }
+async function api(path, opts = {}) {
+  const r = await fetch(path, { headers: { "Content-Type": "application/json" }, ...opts });
+  let data = null;
+  try { data = await r.json(); } catch { /* not JSON */ }
+  if (!r.ok) {
+    console.error(path, r.status, data);
+    throw new Error((data && typeof data.detail === "string" && data.detail) || "Something went wrong; try again");
+  }
+  return data;
+}
+function fmtSize(n) { if (!n) return ""; const u = ["B", "KB", "MB", "GB"]; let i = 0; while (n >= 1024 && i < 3) { n /= 1024; i++; } return n.toFixed(i ? 1 : 0) + " " + u[i]; }
+
+// ---- status ----
+function setLogin(v) {
+  const p = $("#login-pill");
+  p.className = "pill" + (v === true ? " ok" : v === false ? " bad" : "");
+  p.textContent = v === true ? "Signed in" : v === false ? "Not signed in" : "Account: unknown";
+}
+async function refreshStatus(check = false) {
+  try {
+    const s = await api("/api/status" + (check ? "?check=1" : ""));
+    setLogin(s.logged_in);
+    $("#quota").textContent = s.max_downloads_per_day ? `${s.downloads_today}/${s.max_downloads_per_day} today` : `${s.downloads_today} today`;
+    if (!$("#dl-project").value) $("#dl-project").placeholder = `Project name (default: ${s.default_project_name})`;
+    if (!$("#type").options.length) {
+      $("#type").innerHTML = s.categories.map(c => `<option>${esc(c)}</option>`).join("");
+      $("#agent-type").innerHTML = s.categories.map(c => `<option>${esc(c)}</option>`).join("");
+    }
+    if (!$("#agent-project").value) $("#agent-project").placeholder = `Project name (default: ${s.default_project_name})`;
+  } catch (e) { toast(e.message); }
+}
+$("#btn-check").addEventListener("click", async e => {
+  e.target.disabled = true; e.target.textContent = "Checking…";
+  await refreshStatus(true);
+  e.target.disabled = false; e.target.textContent = "Check sign-in";
+});
+
+// ---- download ----
+async function download(url, btn) {
+  if (btn) { btn.disabled = true; btn.dataset.label = btn.textContent; btn.textContent = "Downloading…"; }
+  $("#dl-result").textContent = "Downloading… large files can take a few minutes.";
+  try {
+    const r = await api("/api/download", { method: "POST", body: JSON.stringify({ url, project_name: $("#dl-project").value }) });
+    $("#dl-result").innerHTML = `${r.cached ? "Already stored" : "Done"}: <a href="${esc(r.file_url)}">${esc(r.filename)}</a> (${fmtSize(r.size)})`;
+    refreshFiles(); refreshStatus();
+  } catch (e) {
+    $("#dl-result").textContent = e.message;
+    toast(e.message);
+    if (/signed in/i.test(e.message)) setLogin(false);
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = btn.dataset.label; }
+  }
+}
+$("#dl-form").addEventListener("submit", e => { e.preventDefault(); download($("#dl-url").value.trim(), $("#dl-btn")); });
+
+// ---- search ----
+let page = 1;
+async function runSearch() {
+  const btn = $("#search-btn");
+  btn.disabled = true; btn.textContent = "Searching…";
+  try {
+    const r = await api(`/api/search?q=${encodeURIComponent($("#q").value)}&type=${encodeURIComponent($("#type").value)}&page=${page}`);
+    $("#results").innerHTML = r.items.length ? r.items.map(it => `<div class="card">
+        ${it.thumbnail ? `<img loading="lazy" src="${esc(it.thumbnail)}" alt="">` : ""}
+        <div class="body"><div class="title" title="${esc(it.title)}">${esc(it.title || it.id)}</div>
+        <div class="row"><a href="${esc(it.url)}" target="_blank" rel="noopener" class="muted">Open</a>
+        <button class="sm primary" data-url="${esc(it.url)}" style="margin-left:auto">Download</button></div></div></div>`).join("")
+      : `<div class="muted">No results.</div>`;
+    $("#pager").style.display = "flex";
+    $("#pageno").textContent = `Page ${page}`;
+    $("#prev").disabled = page <= 1;
+  } catch (e) { toast(e.message); }
+  finally { btn.disabled = false; btn.textContent = "Search"; }
+}
+$("#search-form").addEventListener("submit", e => { e.preventDefault(); page = 1; runSearch(); });
+$("#prev").addEventListener("click", () => { if (page > 1) { page--; runSearch(); } });
+$("#next").addEventListener("click", () => { page++; runSearch(); });
+$("#results").addEventListener("click", e => { const b = e.target.closest("button[data-url]"); if (b) download(b.dataset.url, b); });
+
+// ---- files ----
+async function refreshFiles() {
+  try {
+    const rows = await api("/api/files");
+    $("#files-empty").style.display = rows.length ? "none" : "block";
+    $("#files").innerHTML = rows.map(f => `<tr>
+      <td><a href="${esc(f.file_url)}">${esc(f.filename)}</a><div class="muted"><a href="${esc(f.item_url)}" target="_blank" rel="noopener">${esc(f.item_id)}</a></div></td>
+      <td>${fmtSize(f.size)}</td><td>${esc(f.project_name)}</td><td>${esc(new Date(f.downloaded_at).toLocaleString())}</td>
+      <td><button class="sm" data-copy="${esc(f.file_url)}">Copy link</button> <button class="sm danger" data-del="${esc(f.item_id)}">Delete</button></td></tr>`).join("");
+  } catch (e) { toast(e.message); }
+}
+$("#files").addEventListener("click", async e => {
+  const c = e.target.closest("[data-copy]"), d = e.target.closest("[data-del]");
+  if (c) { await navigator.clipboard.writeText(c.dataset.copy); toast("Link copied"); }
+  if (d && confirm("Delete this stored file?")) { try { await api(`/api/files/${d.dataset.del}`, { method: "DELETE" }); refreshFiles(); } catch (err) { toast(err.message); } }
+});
+
+// ---- sign-in window ----
+const rb = { ws: null, objectUrl: null };
+const SPECIAL_KEYS = new Set(["Enter", "Backspace", "Tab", "Delete", "Escape", "ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End", "PageUp", "PageDown"]);
+$("#btn-login").addEventListener("click", async () => {
+  let token;
+  try { token = (await api("/api/login/token", { method: "POST" })).token; } catch (e) { toast(e.message); return; }
+  $("#rb-status").textContent = "starting…";
+  $("#rb-img").removeAttribute("src");
+  $("#rb-dlg").showModal();
+  const proto = location.protocol === "https:" ? "wss" : "ws";
+  const ws = new WebSocket(`${proto}://${location.host}/ws/login?token=${encodeURIComponent(token)}`);
+  ws.binaryType = "blob";
+  rb.ws = ws;
+  ws.onmessage = ev => {
+    if (ev.data instanceof Blob) {
+      const u = URL.createObjectURL(ev.data);
+      $("#rb-img").src = u;
+      if (rb.objectUrl) URL.revokeObjectURL(rb.objectUrl);
+      rb.objectUrl = u;
+      return;
+    }
+    const m = JSON.parse(ev.data);
+    if (m.type === "ready") { $("#rb-status").textContent = "connected"; $("#rb-img").focus(); }
+    else if (m.type === "url") { if (document.activeElement !== $("#rb-url")) $("#rb-url").value = m.url; }
+    else if (m.type === "error") { toast(m.message); }
+  };
+  ws.onclose = () => {
+    if (rb.ws === ws) { rb.ws = null; if ($("#rb-dlg").open) $("#rb-dlg").close(); }
+    $("#rb-status").textContent = "closed";
+    setTimeout(() => $("#btn-check").click(), 500);
+  };
+});
+function rbSend(msg) { if (rb.ws && rb.ws.readyState === 1) rb.ws.send(JSON.stringify(msg)); }
+function rbPos(e) { const r = $("#rb-img").getBoundingClientRect(); return { x: Math.round((e.clientX - r.left) * 1280 / r.width), y: Math.round((e.clientY - r.top) * 800 / r.height) }; }
+function rbClampPos(e) { const p = rbPos(e); return { x: Math.min(1279, Math.max(0, p.x)), y: Math.min(799, Math.max(0, p.y)) }; }
+const BUTTONS = ["left", "middle", "right"];
+const img = $("#rb-img");
+let lastMove = 0, dragging = false;
+img.addEventListener("mousedown", e => { e.preventDefault(); img.focus(); dragging = true; rbSend({ t: "mouse", action: "down", button: BUTTONS[e.button] || "left", ...rbPos(e) }); });
+window.addEventListener("mouseup", e => { if (!dragging) return; dragging = false; rbSend({ t: "mouse", action: "up", button: BUTTONS[e.button] || "left", ...rbClampPos(e) }); });
+window.addEventListener("mousemove", e => {
+  if (!$("#rb-dlg").open || (!dragging && e.target !== img)) return;
+  const now = Date.now();
+  if (dragging || now - lastMove > 50) { lastMove = now; rbSend({ t: "mouse", action: "move", ...rbClampPos(e) }); }
+});
+img.addEventListener("wheel", e => { e.preventDefault(); rbSend({ t: "wheel", dx: e.deltaX, dy: e.deltaY, ...rbPos(e) }); }, { passive: false });
+img.addEventListener("contextmenu", e => e.preventDefault());
+img.addEventListener("keydown", e => {
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "v") return;
+  const mods = [e.ctrlKey && "Control", e.altKey && "Alt", e.metaKey && "Meta"].filter(Boolean);
+  if (e.key.length === 1 && !mods.length) rbSend({ t: "text", text: e.key });
+  else if (SPECIAL_KEYS.has(e.key) || (e.key.length === 1 && mods.length)) rbSend({ t: "key", key: [...mods, e.shiftKey && e.key.length > 1 ? "Shift" : null, e.key].filter(Boolean).join("+") });
+  else return;
+  e.preventDefault();
+});
+img.addEventListener("paste", e => { const text = e.clipboardData.getData("text"); if (text) rbSend({ t: "text", text }); e.preventDefault(); });
+$("#rb-go").addEventListener("click", () => rbSend({ t: "goto", url: $("#rb-url").value }));
+$("#rb-url").addEventListener("keydown", e => { if (e.key === "Enter") rbSend({ t: "goto", url: $("#rb-url").value }); });
+$("#rb-back").addEventListener("click", () => rbSend({ t: "back" }));
+$("#rb-reload").addEventListener("click", () => rbSend({ t: "reload" }));
+$("#rb-done").addEventListener("click", () => { rbSend({ t: "done" }); $("#rb-status").textContent = "saving…"; });
+$("#rb-dlg").addEventListener("cancel", e => e.preventDefault());
+$("#rb-dlg").addEventListener("close", () => { if (rb.ws) rbSend({ t: "done" }); });
+
+// ---- agent ----
+const STATUS_TEXT = { downloaded: "Downloaded", picked: "Picked (not downloaded)", no_match: "Nothing fit the brief", error: "Couldn't finish" };
+function renderJob(job) {
+  const st = $("#agent-status"), box = $("#agent-result");
+  if (job.status === "queued" || job.status === "running") {
+    st.innerHTML = `<span class="spinner"></span>${job.status === "queued" ? "Waiting for the previous request to finish…" : "Searching and reviewing… this usually takes 1–4 minutes."}`;
+    box.innerHTML = "";
+    return;
+  }
+  if (job.status === "failed") { st.textContent = job.error || "The agent couldn't finish; try again."; box.innerHTML = ""; return; }
+  const r = job.result || {};
+  st.textContent = `${STATUS_TEXT[r.status] || r.status} · ${job.duration_seconds ?? "?"}s`;
+  const c = r.chosen;
+  const file = job.file && job.file.file_url ? `<div>File: <a href="${esc(job.file.file_url)}">${esc(job.file.filename)}</a> (${fmtSize(job.file.size)})</div>` : "";
+  box.innerHTML = `<div>${esc(r.summary || "")}</div>` + (c ? `<div class="pick">
+      <div><span class="score">${esc(c.score)}/10</span> · <a href="${esc(c.url)}" target="_blank" rel="noopener">${esc(c.title)}</a></div>
+      ${file}
+      ${c.reasons && c.reasons.length ? `<div>Why it fits:<ul>${c.reasons.map(x => `<li>${esc(x)}</li>`).join("")}</ul></div>` : ""}
+      ${c.concerns && c.concerns.length ? `<div class="concern">Concerns:<ul>${c.concerns.map(x => `<li>${esc(x)}</li>`).join("")}</ul></div>` : ""}
+    </div>` : "") + ((r.alternatives || []).length ? `<div><div class="muted">Also considered</div>${r.alternatives.map(a =>
+      `<div class="alt"><span class="score">${esc(a.score)}/10</span> <a href="${esc(a.url)}" target="_blank" rel="noopener">${esc(a.title)}</a> <button class="sm" data-url="${esc(a.url)}">Download</button><div class="muted">${esc(a.note)}</div></div>`).join("")}</div>` : "")
+    + ((r.queries_tried || []).length ? `<div class="muted">Searched: ${r.queries_tried.map(esc).join(" · ")}</div>` : "");
+  if (job.file) { refreshFiles(); refreshStatus(); }
+}
+async function pollJob(id) {
+  for (;;) {
+    let job;
+    try { job = await api(`/api/agent/${id}?wait=20`); } catch (e) { toast(e.message); await new Promise(r => setTimeout(r, 5000)); continue; }
+    renderJob(job);
+    if (job.status !== "queued" && job.status !== "running") return job;
+  }
+}
+$("#agent-form").addEventListener("submit", async e => {
+  e.preventDefault();
+  const btn = $("#agent-btn");
+  btn.disabled = true;
+  try {
+    const job = await api("/api/agent", { method: "POST", body: JSON.stringify({
+      brief: $("#brief").value, category: $("#agent-type").value, project_name: $("#agent-project").value,
+      download: !$("#agent-review-only").checked, wait: false }) });
+    renderJob(job);
+    await pollJob(job.id);
+  } catch (err) { toast(err.message); $("#agent-status").textContent = err.message; }
+  finally { btn.disabled = false; }
+});
+$("#agent-result").addEventListener("click", e => { const b = e.target.closest("button[data-url]"); if (b) download(b.dataset.url, b); });
+
+refreshStatus(); refreshFiles();
+setInterval(refreshStatus, 30000);
+</script>
+</body>
+</html>

@@ -1,0 +1,46 @@
+# Coolify deployment (Docker Compose build pack). No host ports: Coolify's proxy
+# routes the domain to port 8000. SERVICE_* variables are filled in by Coolify.
+services:
+  envato:
+    build: .
+    restart: unless-stopped
+    expose:
+      - "8000"
+    environment:
+      - SERVICE_FQDN_ENVATO_8000
+      # Dashboard login (user ADMIN_USER). Coolify generates and stores the password.
+      - ADMIN_USER=${ADMIN_USER:-admin}
+      - ADMIN_PASSWORD=${SERVICE_PASSWORD_ADMIN}
+      # Key for API clients (n8n etc.): header "X-API-Key: <key>". Coolify generates it.
+      - API_KEY=${SERVICE_PASSWORD_64_APIKEY}
+      # Optional: links are built from the request URL, which works behind Coolify's proxy.
+      - PUBLIC_BASE_URL=${PUBLIC_BASE_URL:-}
+      - DEFAULT_PROJECT_NAME=${DEFAULT_PROJECT_NAME:-API downloads}
+      - MIN_SECONDS_BETWEEN_DOWNLOADS=${MIN_SECONDS_BETWEEN_DOWNLOADS:-15}
+      - MAX_DOWNLOADS_PER_DAY=${MAX_DOWNLOADS_PER_DAY:-100}
+      - FILE_TTL_HOURS=${FILE_TTL_HOURS:-24}
+      - LINK_TTL_HOURS=${LINK_TTL_HOURS:-24}
+      - BROWSER_IDLE_MINUTES=${BROWSER_IDLE_MINUTES:-10}
+      - DOWNLOAD_BUTTON_SELECTOR=${DOWNLOAD_BUTTON_SELECTOR:-}
+      - PROJECT_INPUT_SELECTOR=${PROJECT_INPUT_SELECTOR:-}
+      - CONFIRM_BUTTON_SELECTOR=${CONFIRM_BUTTON_SELECTOR:-}
+      # Review agent (Claude Code). Run `claude setup-token` on your PC and paste the token here.
+      - CLAUDE_CODE_OAUTH_TOKEN=${CLAUDE_CODE_OAUTH_TOKEN:-}
+      - CLAUDE_MODEL=${CLAUDE_MODEL:-}
+      - CLAUDE_EFFORT=${CLAUDE_EFFORT:-}
+      - AGENT_TIMEOUT_SECONDS=${AGENT_TIMEOUT_SECONDS:-1200}
+      - AGENT_MAX_ITEM_VIEWS=${AGENT_MAX_ITEM_VIEWS:-8}
+      - AGENT_MAX_TURNS=${AGENT_MAX_TURNS:-40}
+      - DATA_DIR=/data
+    volumes:
+      - envato-data:/data
+    shm_size: "1gb"  # Chromium needs more than Docker's 64MB default
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health')"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+volumes:
+  envato-data:

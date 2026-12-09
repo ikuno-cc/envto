@@ -1,0 +1,14 @@
+# Local run: cp .env.example .env && docker compose up --build  ->  http://localhost:8000
+services:
+  envato:
+    build: .
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    env_file: .env
+    volumes:
+      - envato-data:/data
+    shm_size: "1gb"
+
+volumes:
+  envato-data:

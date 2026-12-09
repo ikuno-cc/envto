@@ -1,0 +1,526 @@
+"""The logged-in Envato Elements browser.
+
+One persistent Chromium profile (Scrapling's AsyncStealthySession) holds the account
+session. Searches and downloads open their own tab in it, one at a time. The interactive
+login viewer (remote_browser.py) opens a tab in the same context, so signing in there
+is immediately visible to downloads.
+
+Envato has no public download API for Elements, so downloads drive the site the way a
+person does: open the item page, click Download, name the project in the licence
+dialog, and catch the file the browser receives.
+"""
+import asyncio
+import logging
+import re
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from urllib.parse import quote, unquote, urlparse
+
+import httpx
+
+from app import config, store
+
+log = logging.getLogger("envato")
+
+CONFIRM_BTN_RE = re.compile(r"(add|licen[cs]e|create)\b.*\bdownload|^\s*download\s*$|^\s*add\s*(&|and)?\s*download", re.I)
+LOGIN_HOSTS = ("account.envato.com",)
+
+# Search categories: the API value maps to the site's path segment.
+CATEGORIES = {
+    "all": "all-items",
+    "video": "stock-video",
+    "video-templates": "video-templates",
+    "music": "audio",
+    "sound-effects": "sound-effects",
+    "photos": "photos",
+    "graphics": "graphics",
+    "graphic-templates": "graphic-templates",
+    "presentation-templates": "presentation-templates",
+    "fonts": "fonts",
+    "3d": "3d",
+    "web-templates": "web-templates",
+}
+
+SEARCH_JS = r"""
+() => {
+  const re = /^https:\/\/elements\.envato\.com\/(?:[a-z]{2}\/)?[a-z0-9-]+-([A-Z0-9]{6,10})\/?(?:[?#].*)?$/;
+  const firstSrc = srcset => (srcset || '').split(',').map(s => s.trim().split(' ')[0]).filter(Boolean).pop() || null;
+  const seen = new Map();
+  for (const a of document.querySelectorAll('a[href]')) {
+    const m = a.href.match(re);
+    if (!m) continue;
+    const id = m[1];
+    // The link is usually an empty overlay; the picture sits beside it in the card.
+    let card = a, media = null;
+    for (let i = 0; i < 6 && card && !media; i++) {
+      media = card.querySelector('img, video[poster]');
+      if (!media) card = card.parentElement;
+    }
+    let thumb = null;
+    if (media && media.tagName === 'IMG') thumb = media.currentSrc || media.getAttribute('src') || firstSrc(media.getAttribute('srcset'));
+    else if (media) thumb = media.getAttribute('poster');
+    const preview = card && card.querySelector('video[src]');
+    const title = (a.getAttribute('aria-label') || a.textContent || (media && media.alt) || '').trim().replace(/\s+/g, ' ');
+    const prev = seen.get(id) || {};
+    seen.set(id, {
+      id,
+      url: a.href.split(/[?#]/)[0],
+      title: prev.title || title,
+      thumbnail: prev.thumbnail || thumb || null,
+      preview: prev.preview || (preview && preview.getAttribute('src')) || null,
+    });
+  }
+  return [...seen.values()];
+}
+"""
+
+# Marks the item's own Download button with data-envdl-pick. Related items further down the
+# page have icon-only "Download" buttons too, so buttons inside a small card that links to a
+# different item are skipped, and a labelled button nearest the top wins.
+PICK_DOWNLOAD_JS = r"""
+(itemId) => {
+  document.querySelectorAll('[data-envdl-pick]').forEach(x => x.removeAttribute('data-envdl-pick'));
+  const isItemLink = a => /-[A-Z0-9]{6,10}\/?$/.test(a.pathname);
+  const cands = [];
+  for (const e of document.querySelectorAll('button, a, [role="button"]')) {
+    const text = (e.innerText || '').trim();
+    const label = text || (e.getAttribute('aria-label') || '').trim();
+    const tid = e.getAttribute('data-testid') || '';
+    if (!/^download\b/i.test(label) && !/download/i.test(tid)) continue;
+    if (/preview|subscribe|unlimited/i.test(label + ' ' + tid)) continue;
+    const r = e.getBoundingClientRect();
+    if (r.width < 1 || r.height < 1) continue;
+    let other = false;
+    for (let c = e.parentElement; c && c !== document.body; c = c.parentElement) {
+      if (c.getBoundingClientRect().height > 400) break;
+      const links = [...c.querySelectorAll('a[href]')].filter(isItemLink);
+      if (links.some(a => !a.pathname.replace(/\/$/, '').endsWith('-' + itemId))) { other = true; break; }
+      if (links.length) break;
+    }
+    if (other) continue;
+    cands.push({ e, y: r.top + window.scrollY, labelled: text.length > 0 });
+  }
+  cands.sort((a, b) => (b.labelled - a.labelled) || (a.y - b.y));
+  if (!cands.length) {
+    return { found: false, subscribe: !!document.querySelector('[data-testid="subscribe-cta-button"]') };
+  }
+  cands[0].e.setAttribute('data-envdl-pick', '1');
+  return { found: true, count: cands.length };
+}
+"""
+
+
+# Text and preview media of an item page. The first <video>/<audio> in <main> is the
+# item's own preview; later ones belong to "similar items".
+ITEM_JS = r"""
+() => {
+  const meta = n => (document.querySelector(`meta[property="${n}"],meta[name="${n}"]`) || {}).content || null;
+  const main = document.querySelector('main') || document.body;
+  let text = main.innerText || '';
+  for (const stop of ['\nSimilar ', '\nMore from ', '\nMore from this series']) {
+    const i = text.indexOf(stop);
+    if (i > 200) text = text.slice(0, i);
+  }
+  text = text.split('\n')
+    .filter(l => !/subscription from|Unlimited downloads|AI Tools:|Lifetime commercial|Easy cancellation|Subscribe to download|Download preview|Save to Workspace|Already have an account|Get unlimited/i.test(l))
+    .join('\n').replace(/\n{3,}/g, '\n\n').trim().slice(0, 3000);
+  const video = main.querySelector('video');
+  const audio = [...document.querySelectorAll('audio, audio source')].map(a => a.src).filter(Boolean);
+  return {
+    title: (document.querySelector('h1') || {}).innerText || meta('og:title'),
+    text,
+    image: meta('og:image'),
+    preview_video: video ? (video.currentSrc || video.src || (video.querySelector('source') || {}).src || null) : null,
+    preview_audio: audio.find(u => /\.mp3(\?|$)/.test(u)) || audio[0] || null,
+  };
+}
+"""
+
+
+class NotLoggedIn(Exception):
+    pass
+
+
+class DownloadFailed(Exception):
+    pass
+
+
+def is_login_url(url: str) -> bool:
+    p = urlparse(url or "")
+    return (p.hostname or "") in LOGIN_HOSTS or "sign_in" in p.path or "/sign-in" in p.path
+
+
+def find_download_url(data) -> str | None:
+    """Find a file URL in a JSON response from the site's own download call."""
+    if isinstance(data, dict):
+        for k, v in data.items():
+            if isinstance(v, str) and v.startswith(("https://", "http://")) and re.search(r"download.*url|^url$", k, re.I):
+                return v
+        for v in data.values():
+            found = find_download_url(v)
+            if found:
+                return found
+    elif isinstance(data, list):
+        for v in data:
+            found = find_download_url(v)
+            if found:
+                return found
+    return None
+
+
+def filename_from_response(headers: dict, url: str) -> str:
+    cd = headers.get("content-disposition", "")
+    m = re.search(r"filename\*=(?:UTF-8'')?([^;]+)", cd, re.I) or re.search(r'filename="?([^";]+)"?', cd, re.I)
+    if m:
+        return unquote(m.group(1).strip())
+    return unquote(Path(urlparse(url).path).name) or "download"
+
+
+class EnvatoBrowser:
+    def __init__(self) -> None:
+        self.session = None
+        self.lock = asyncio.Lock()  # one search/download at a time
+        self._start_lock = asyncio.Lock()
+        self.last_used = time.monotonic()
+        self.viewers = 0  # open interactive login viewers; the browser isn't idled while > 0
+        self._login_cache: tuple[float, bool] | None = None
+
+    # ---- lifecycle ----------------------------------------------------------------
+
+    @property
+    def running(self) -> bool:
+        return self.session is not None
+
+    @property
+    def context(self):
+        return self.session.context
+
+    async def ensure_started(self) -> None:
+        self.last_used = time.monotonic()
+        if self.session is not None:
+            return
+        async with self._start_lock:
+            if self.session is not None:
+                return
+            from scrapling.fetchers import AsyncStealthySession
+
+            config.PROFILE_DIR.mkdir(parents=True, exist_ok=True)
+            session = AsyncStealthySession(
+                headless=True,
+                user_data_dir=str(config.PROFILE_DIR),
+                additional_args={"accept_downloads": True},
+            )
+            await session.start()
+            if config.STATE_FILE.exists():
+                try:
+                    await session.load_state(config.STATE_FILE)
+                except Exception as e:
+                    log.warning("Restoring saved browser state failed: %s", e)
+            self.session = session
+            log.info("Browser started")
+
+    async def save_state(self) -> None:
+        if self.session is not None:
+            try:
+                await self.session.save_state(config.STATE_FILE)
+            except Exception as e:
+                log.warning("Saving browser state failed: %s", e)
+
+    async def close(self) -> None:
+        async with self._start_lock:
+            session, self.session = self.session, None
+            if session is None:
+                return
+            try:
+                await session.save_state(config.STATE_FILE)
+            except Exception as e:
+                log.warning("Saving browser state failed: %s", e)
+            try:
+                await session.close()
+            except Exception as e:
+                log.warning("Closing browser failed: %s", e)
+            log.info("Browser closed")
+
+    async def close_if_idle(self) -> None:
+        idle = time.monotonic() - self.last_used
+        if (self.session is not None and self.viewers == 0 and not self.lock.locked()
+                and config.BROWSER_IDLE_MINUTES > 0 and idle > config.BROWSER_IDLE_MINUTES * 60):
+            await self.close()
+
+    def forget_login_status(self) -> None:
+        self._login_cache = None
+
+    # ---- login check --------------------------------------------------------------
+
+    async def is_logged_in(self, force: bool = False) -> bool:
+        if not force and self._login_cache and time.monotonic() - self._login_cache[0] < 300:
+            return self._login_cache[1]
+        async with self.lock:
+            await self.ensure_started()
+            page = await self.context.new_page()
+            try:
+                await page.goto(f"{config.ENVATO_BASE}/account/downloads", wait_until="domcontentloaded", timeout=45000)
+                await page.wait_for_timeout(2500)
+                ok = not is_login_url(page.url) and not await self._shows_sign_in(page)
+            finally:
+                await page.close()
+                self.last_used = time.monotonic()
+        self._login_cache = (time.monotonic(), ok)
+        return ok
+
+    @staticmethod
+    async def _shows_sign_in(page) -> bool:
+        """True when the page offers a sign-in link and no account menu, i.e. we're logged out."""
+        for loc in (page.get_by_role("link", name=re.compile(r"^\s*sign in\s*$", re.I)),
+                    page.get_by_role("button", name=re.compile(r"^\s*sign in\s*$", re.I))):
+            try:
+                if await loc.first.is_visible(timeout=500):
+                    return True
+            except Exception:
+                pass
+        return False
+
+    # ---- search -------------------------------------------------------------------
+
+    async def search(self, query: str, category: str = "all", page_no: int = 1) -> list[dict]:
+        slug = quote(re.sub(r"\s+", "-", query.strip().lower()), safe="-")
+        url = f"{config.ENVATO_BASE}/{CATEGORIES[category]}/{slug}"
+        if page_no > 1:
+            url += f"/pg-{page_no}"
+        async with self.lock:
+            await self.ensure_started()
+            page = await self.context.new_page()
+            try:
+                await page.goto(url, wait_until="domcontentloaded", timeout=45000)
+                try:
+                    await page.wait_for_load_state("networkidle", timeout=8000)
+                except Exception:
+                    pass  # pages with streaming previews never go idle; what's rendered is enough
+                items = await page.evaluate(SEARCH_JS)
+            finally:
+                await page.close()
+                self.last_used = time.monotonic()
+        return items
+
+    # ---- item details ------------------------------------------------------------
+
+    async def inspect(self, item_url: str) -> dict:
+        """Details of one item for review: text info, preview media URLs and a screenshot."""
+        async with self.lock:
+            await self.ensure_started()
+            page = await self.context.new_page()
+            try:
+                await page.set_viewport_size({"width": 1280, "height": 900})
+                await page.goto(item_url, wait_until="domcontentloaded", timeout=45000)
+                try:
+                    await page.wait_for_load_state("networkidle", timeout=6000)
+                except Exception:
+                    pass
+                info = await page.evaluate(ITEM_JS)
+                info["screenshot"] = await page.screenshot(type="jpeg", quality=70)
+                info["url"] = page.url.split("?")[0]
+            finally:
+                await page.close()
+                self.last_used = time.monotonic()
+        return info
+
+    # ---- download -----------------------------------------------------------------
+
+    async def download(self, item_id: str, item_url: str, project_name: str) -> dict:
+        """Download one item into FILES_DIR/<item_id>/ and return its metadata."""
+        async with self.lock:
+            wait = store.wait_seconds()
+            if wait:
+                await asyncio.sleep(wait)
+            store.check_quota()
+            await self.ensure_started()
+            store.mark_download_started()
+            try:
+                return await self._download(item_id, item_url, project_name)
+            finally:
+                self.last_used = time.monotonic()
+
+    async def _download(self, item_id: str, item_url: str, project_name: str) -> dict:
+        ctx = self.context
+        loop = asyncio.get_running_loop()
+        got_download: asyncio.Future = loop.create_future()
+        sniffed: dict = {}
+        pages = []
+
+        def on_download(d):
+            if not got_download.done():
+                got_download.set_result(d)
+
+        async def inspect(resp):
+            if "url" in sniffed or "json" not in (resp.headers.get("content-type") or ""):
+                return
+            if "download" not in resp.url.lower():
+                return
+            try:
+                found = find_download_url(await resp.json())
+            except Exception:
+                return
+            if found:
+                sniffed["url"] = found
+                sniffed["at"] = time.monotonic()
+
+        def watch(p):
+            pages.append(p)
+            p.on("download", on_download)
+            p.on("response", lambda r: asyncio.ensure_future(inspect(r)))
+
+        ctx.on("page", watch)
+        page = await ctx.new_page()
+        if page not in pages:
+            watch(page)
+        try:
+            await page.goto(item_url, wait_until="domcontentloaded", timeout=60000)
+            if is_login_url(page.url):
+                raise NotLoggedIn()
+            button, subscribe_only = await self._find_download_button(page, item_id)
+            if button is None:
+                if await self._shows_sign_in(page):
+                    raise NotLoggedIn()
+                if subscribe_only:
+                    raise DownloadFailed("This account doesn't have an active subscription for downloads")
+                raise DownloadFailed("Couldn't find the Download button on the item page")
+            await button.click()
+
+            deadline = time.monotonic() + 90
+            dialog_attempts = 0
+            while not got_download.done():
+                if time.monotonic() > deadline:
+                    break
+                if "url" in sniffed and time.monotonic() - sniffed["at"] > 10:
+                    break  # the site handed out a file URL but the browser didn't start a download
+                if dialog_attempts < 4 and await self._handle_licence_dialog(page, project_name):
+                    dialog_attempts += 1
+                await asyncio.wait([got_download], timeout=1.5)
+
+            dest = store.item_dir(item_id)
+            dest.mkdir(parents=True, exist_ok=True)
+            if got_download.done():
+                d = got_download.result()
+                filename = store.safe_filename(d.suggested_filename)
+                await asyncio.wait_for(d.save_as(dest / filename), timeout=config.DOWNLOAD_TIMEOUT_SECONDS)
+            elif "url" in sniffed:
+                filename = await self._fetch(sniffed["url"], dest)
+            else:
+                raise DownloadFailed("The download didn't start")
+        except Exception as e:
+            await self._debug_snapshot(page, item_id)
+            if isinstance(e, (NotLoggedIn, DownloadFailed)):
+                if isinstance(e, NotLoggedIn):
+                    self._login_cache = (time.monotonic(), False)
+                raise
+            raise DownloadFailed(str(e).splitlines()[0][:300] if str(e) else type(e).__name__) from e
+        finally:
+            ctx.remove_listener("page", watch)
+            for p in pages:
+                try:
+                    await p.close()
+                except Exception:
+                    pass
+
+        meta = {
+            "item_id": item_id,
+            "item_url": item_url,
+            "filename": filename,
+            "size": (dest / filename).stat().st_size,
+            "project_name": project_name,
+            "downloaded_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        }
+        store.save_meta(meta)
+        store.log_download({"at": meta["downloaded_at"], "item_id": item_id, "item_url": item_url,
+                            "project_name": project_name, "filename": filename, "size": meta["size"]})
+        self._login_cache = (time.monotonic(), True)
+        return meta
+
+    async def _find_download_button(self, page, item_id: str):
+        """Return (locator of the item's Download button or None, only-a-subscribe-button-shown)."""
+        if config.DOWNLOAD_BUTTON_SELECTOR:
+            loc = page.locator(config.DOWNLOAD_BUTTON_SELECTOR).first
+            try:
+                await loc.wait_for(state="visible", timeout=20000)
+                return loc, False
+            except Exception:
+                return None, False
+        deadline = time.monotonic() + 20
+        result = {}
+        while time.monotonic() < deadline:
+            try:
+                result = await page.evaluate(PICK_DOWNLOAD_JS, item_id)
+            except Exception:
+                result = {}
+            if result.get("found"):
+                return page.locator("[data-envdl-pick]").first, False
+            await page.wait_for_timeout(1000)
+        return None, bool(result.get("subscribe"))
+
+    async def _handle_licence_dialog(self, page, project_name: str) -> bool:
+        """Fill in and confirm Envato's "which project is this for?" dialog. True if it acted."""
+        dialog = page.get_by_role("dialog").last
+        try:
+            if not await dialog.is_visible(timeout=300):
+                return False
+        except Exception:
+            return False
+
+        # 1. An existing project with this name: pick it.
+        try:
+            option = dialog.get_by_text(project_name, exact=True).first
+            if await option.is_visible(timeout=300):
+                await option.click()
+        except Exception:
+            pass
+
+        # 2. A project-name box: type the name.
+        field = dialog.locator(config.PROJECT_INPUT_SELECTOR) if config.PROJECT_INPUT_SELECTOR else \
+            dialog.locator('input[type="text"], input:not([type]), textarea')
+        try:
+            if await field.count() and await field.first.is_visible(timeout=300):
+                if not (await field.first.input_value()).strip():
+                    await field.first.fill(project_name)
+        except Exception:
+            pass
+
+        # 3. Confirm.
+        confirm = dialog.locator(config.CONFIRM_BUTTON_SELECTOR).first if config.CONFIRM_BUTTON_SELECTOR else None
+        if confirm is None:
+            buttons = dialog.get_by_role("button", name=CONFIRM_BTN_RE)
+            n = await buttons.count()
+            for i in range(n):
+                if await buttons.nth(i).is_enabled():
+                    confirm = buttons.nth(i)
+                    break
+        if confirm is None:
+            return False
+        try:
+            await confirm.click(timeout=3000)
+            return True
+        except Exception:
+            return False
+
+    async def _fetch(self, url: str, dest: Path) -> str:
+        """Stream a file URL to disk with the browser's cookies."""
+        cookies = {c["name"]: c["value"] for c in await self.context.cookies(url)}
+        ua = await self.context.pages[0].evaluate("navigator.userAgent") if self.context.pages else None
+        headers = {"User-Agent": ua} if ua else {}
+        async with httpx.AsyncClient(follow_redirects=True, timeout=httpx.Timeout(60, read=300)) as client:
+            async with client.stream("GET", url, cookies=cookies, headers=headers) as r:
+                r.raise_for_status()
+                filename = store.safe_filename(filename_from_response(r.headers, str(r.url)))
+                with (dest / filename).open("wb") as f:
+                    async for chunk in r.aiter_bytes(1 << 20):
+                        f.write(chunk)
+        return filename
+
+    async def _debug_snapshot(self, page, item_id: str) -> None:
+        try:
+            config.DEBUG_DIR.mkdir(parents=True, exist_ok=True)
+            await page.screenshot(path=str(config.DEBUG_DIR / "last-failure.png"), full_page=False)
+            (config.DEBUG_DIR / "last-failure.txt").write_text(
+                f"{datetime.now(timezone.utc).isoformat()} item={item_id} url={page.url}\n")
+        except Exception:
+            pass
