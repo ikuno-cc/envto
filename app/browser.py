@@ -197,6 +197,26 @@ CONSENT_TEXT_RE = re.compile(
     r"^\s*(accept|allow|agree|i agree|ok|okay|got it)( all)?( cookies)?( and (continue|close))?\s*$", re.I)
 
 
+# Result pages autoplay dozens of video previews and load ad/analytics scripts. On a small
+# server their decoding and scripting slow every page a lot; nothing here needs them (preview
+# URLs are read from the page, and media.py fetches what the agent looks at by itself).
+TRACKER_RE = re.compile(
+    r"googletagmanager|google-analytics|doubleclick|googleadservices|googlesyndication|bat\.bing|"
+    r"facebook\.(net|com)/tr|connect\.facebook|tiktok|hotjar|clarity\.ms|cdn\.segment|sentry|"
+    r"datadoghq|newrelic|nr-data|braze|intercom|optimizely|amplitude|mixpanel", re.I)
+
+
+async def _skip_heavy_requests(route) -> None:
+    req = route.request
+    try:
+        if req.resource_type == "media" or TRACKER_RE.search(req.url):
+            await route.abort()
+        else:
+            await route.continue_()
+    except Exception:
+        pass  # the page went away meanwhile
+
+
 class NotLoggedIn(Exception):
     pass
 
@@ -278,6 +298,7 @@ class EnvatoBrowser:
                 additional_args={"accept_downloads": True},
             )
             await session.start()
+            await session.context.route("**/*", _skip_heavy_requests)
             if config.STATE_FILE.exists():
                 try:
                     await session.load_state(config.STATE_FILE)
