@@ -248,7 +248,9 @@ class EnvatoBrowser:
         self.last_used = time.monotonic()
         self.viewers = 0  # open interactive login viewers; the browser isn't idled while > 0
         self._login_cache: tuple[float, bool] | None = None
-        self.on_app = False  # Envato redirects this account to app.envato.com (its newer site)
+        # Envato redirects this account to app.envato.com (its newer site). Remembered across
+        # restarts so the first search after a redeploy doesn't pay for the redirect.
+        self.on_app = (config.DATA_DIR / "uses-app-envato").exists()
 
     # ---- lifecycle ----------------------------------------------------------------
 
@@ -403,6 +405,35 @@ class EnvatoBrowser:
 
     # ---- search -------------------------------------------------------------------
 
+    async def _wait_for_results(self, page, timeout: int = 20000) -> list[dict]:
+        """Results of a search page once they've rendered: [] if none appear in time."""
+        # On the newer app's category pages the results are only known once cards are marked
+        # as search results; before that, other rows (recommendations...) can be on the page.
+        ready = f"""() => {{
+          if (document.querySelector('a[data-analytics-context-detail="search-results"]')) return true;
+          const appCategory = location.hostname === 'app.envato.com' && !location.pathname.startsWith('/search/all');
+          return !appCategory && ({SEARCH_JS})().length > 0;
+        }}"""
+        try:
+            await page.wait_for_function(ready, timeout=timeout, polling=250)
+        except Exception:
+            return []
+        items = await page.evaluate(SEARCH_JS)
+        for _ in range(6):  # cards keep arriving for a moment; stop once the count holds
+            await page.wait_for_timeout(400)
+            again = await page.evaluate(SEARCH_JS)
+            if len(again) == len(items):
+                break
+            items = again
+        return items
+
+    def _remember_app(self) -> None:
+        try:
+            config.DATA_DIR.mkdir(parents=True, exist_ok=True)
+            (config.DATA_DIR / "uses-app-envato").touch()
+        except OSError:
+            pass
+
     @staticmethod
     def _app_search_url(query: str, category: str, page_no: int) -> str:
         """Search URL on Envato's newer app, where signed-in accounts are redirected."""
@@ -429,20 +460,15 @@ class EnvatoBrowser:
                     # term for some categories, so search there directly from now on.
                     log.info("Account uses app.envato.com; searching there")
                     self.on_app = True
+                    self._remember_app()
                     await self._open(page, app_url)
-                try:
-                    await page.wait_for_load_state("networkidle", timeout=8000)
-                except Exception:
-                    pass  # pages with streaming previews never go idle; what's rendered is enough
-                items = await page.evaluate(SEARCH_JS)
-                if not items:  # results can render late on a slow machine, or behind a late consent dialog
+                # Don't wait for "network idle": result pages stream video previews and never
+                # go idle. Wait until the results are on the page, then until their count settles.
+                items = await self._wait_for_results(page)
+                if not items:  # maybe a consent dialog showed up late
                     if await self._accept_consent(page, wait_ms=1000):
                         await self.save_state()
-                    try:
-                        await page.wait_for_function(f"() => ({SEARCH_JS})().length > 0", timeout=15000)
-                    except Exception:
-                        pass
-                    items = await page.evaluate(SEARCH_JS)
+                        items = await self._wait_for_results(page, timeout=10000)
                 if not items:
                     # Envato shows fallback items even for nonsense queries, so an empty page
                     # means we got something else: a bot check, an error page, a redirect...
@@ -462,10 +488,15 @@ class EnvatoBrowser:
             try:
                 await page.set_viewport_size({"width": 1280, "height": 900})
                 await self._open(page, item_url)
+                # Item pages stream previews and never go "network idle": wait for the item's
+                # Download button (or the classic page's heading), then a moment for media.
                 try:
-                    await page.wait_for_load_state("networkidle", timeout=6000)
+                    await page.wait_for_function(
+                        "() => [...document.querySelectorAll('button, a')].some(b => /^download\\b/i.test((b.innerText || '').trim()))"
+                        " || !!document.querySelector('main h1')", timeout=15000, polling=250)
                 except Exception:
                     pass
+                await page.wait_for_timeout(800)
                 info = await page.evaluate(ITEM_JS)
                 info["screenshot"] = await page.screenshot(type="jpeg", quality=70)
                 info["url"] = page.url.split("?")[0]
