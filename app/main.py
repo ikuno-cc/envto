@@ -14,7 +14,7 @@ from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from pydantic import BaseModel, Field
 
 from app import agent, config, media, store
-from app.browser import CATEGORIES, DownloadFailed, EnvatoBrowser, NotLoggedIn
+from app.browser import CATEGORIES, DownloadFailed, EnvatoBrowser, NotLoggedIn, SearchFailed
 from app.remote_browser import IDLE_TIMEOUT, ViewerManager
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -152,6 +152,8 @@ async def search(q: str = Query(min_length=1, max_length=120), type: str = "all"
         raise HTTPException(422, f"type must be one of: {', '.join(CATEGORIES)}")
     try:
         items = await browser.search(q, type, page)
+    except SearchFailed as e:
+        raise HTTPException(502, f"Search failed: {e}")
     except Exception as e:
         log.warning("Search failed: %s", e)
         raise HTTPException(502, "Search didn't work just now; try again")

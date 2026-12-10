@@ -146,6 +146,10 @@ class DownloadFailed(Exception):
     pass
 
 
+class SearchFailed(Exception):
+    """The search page loaded but showed no items, so it wasn't a real results page."""
+
+
 def is_login_url(url: str) -> bool:
     p = urlparse(url or "")
     return (p.hostname or "") in LOGIN_HOSTS or "sign_in" in p.path or "/sign-in" in p.path
@@ -304,6 +308,16 @@ class EnvatoBrowser:
                 except Exception:
                     pass  # pages with streaming previews never go idle; what's rendered is enough
                 items = await page.evaluate(SEARCH_JS)
+                if not items:  # results can render late on a slow machine
+                    try:
+                        await page.wait_for_function(f"() => ({SEARCH_JS})().length > 0", timeout=15000)
+                    except Exception:
+                        pass
+                    items = await page.evaluate(SEARCH_JS)
+                if not items:
+                    # Envato shows fallback items even for nonsense queries, so an empty page
+                    # means we got something else: a bot check, an error page, a redirect...
+                    raise SearchFailed(await self._describe_page(page, f"search-{category}"))
             finally:
                 await page.close()
                 self.last_used = time.monotonic()
@@ -521,6 +535,29 @@ class EnvatoBrowser:
                     async for chunk in r.aiter_bytes(1 << 20):
                         f.write(chunk)
         return filename
+
+    async def _describe_page(self, page, name: str) -> str:
+        """One line saying what an unexpected page shows; also saves a screenshot for debugging."""
+        try:
+            title = (await page.title()).strip()
+        except Exception:
+            title = ""
+        try:
+            text = await page.evaluate("() => (document.body && document.body.innerText) || ''")
+        except Exception:
+            text = ""
+        text = re.sub(r"\s+", " ", text).strip()[:200]
+        try:
+            config.DEBUG_DIR.mkdir(parents=True, exist_ok=True)
+            await page.screenshot(path=str(config.DEBUG_DIR / f"{name}.png"), full_page=False)
+        except Exception:
+            pass
+        blocked = re.search(r"just a moment|attention required|verify you are human|access denied|captcha|"
+                            r"unusual traffic|blocked|cloudflare", f"{title} {text}", re.I)
+        kind = "Envato blocked or challenged the server's browser" if blocked else "Envato didn't show search results"
+        desc = f"{kind} (page {page.url!r}, title {title!r}, text {text!r})"
+        log.warning("%s", desc)
+        return desc
 
     async def _debug_snapshot(self, page, item_id: str) -> None:
         try:
