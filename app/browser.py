@@ -207,10 +207,15 @@ TRACKER_RE = re.compile(
     r"datadoghq|newrelic|nr-data|braze|intercom|optimizely|amplitude|mixpanel", re.I)
 
 
+# Set while a download runs: the site's download code may wait on its analytics calls, so
+# nothing is blocked then.
+_BLOCKING = {"paused": 0}
+
+
 async def _skip_heavy_requests(route) -> None:
     req = route.request
     try:
-        if req.resource_type == "media" or TRACKER_RE.search(req.url):
+        if not _BLOCKING["paused"] and (req.resource_type == "media" or TRACKER_RE.search(req.url)):
             await route.abort()
         else:
             await route.continue_()
@@ -243,19 +248,22 @@ def is_login_url(url: str) -> bool:
     return (p.hostname or "") in LOGIN_HOSTS or "sign_in" in p.path or "/sign-in" in p.path
 
 
-def find_download_url(data) -> str | None:
-    """Find a file URL in a JSON response from the site's own download call."""
+def find_download_url(data, strict: bool = False) -> str | None:
+    """Find a file URL in a JSON response from the site's own download call.
+
+    strict: only keys that say "download...url" count, for replies from other calls."""
+    key_re = r"download.*url" if strict else r"download.*url|^url$"
     if isinstance(data, dict):
         for k, v in data.items():
-            if isinstance(v, str) and v.startswith(("https://", "http://")) and re.search(r"download.*url|^url$", k, re.I):
+            if isinstance(v, str) and v.startswith(("https://", "http://")) and re.search(key_re, k, re.I):
                 return v
         for v in data.values():
-            found = find_download_url(v)
+            found = find_download_url(v, strict)
             if found:
                 return found
     elif isinstance(data, list):
         for v in data:
-            found = find_download_url(v)
+            found = find_download_url(v, strict)
             if found:
                 return found
     return None
@@ -621,18 +629,28 @@ class EnvatoBrowser:
         got_download: asyncio.Future = loop.create_future()
         sniffed: dict = {}
         pages = []
+        trace: list[str] = []  # what the page did after the click, kept for failure reports
+        clicked = {"at": None}
+
+        def note(line: str) -> None:
+            if clicked["at"] is not None and len(trace) < 300:
+                trace.append(f"{time.monotonic() - clicked['at']:6.1f}s {line}")
 
         def on_download(d):
             if not got_download.done():
                 got_download.set_result(d)
 
         async def inspect(resp):
-            if "url" in sniffed or "json" not in (resp.headers.get("content-type") or ""):
+            ctype = resp.headers.get("content-type") or ""
+            if resp.request.resource_type not in ("image", "font", "stylesheet", "script"):
+                note(f"{resp.status} {resp.request.method} {resp.request.resource_type} {ctype[:40]} {resp.url[:200]}")
+            if "url" in sniffed or "json" not in ctype:
                 return
-            if "download" not in resp.url.lower():
+            # Before the click only the site's own download calls count; after it, any JSON reply.
+            if clicked["at"] is None and "download" not in resp.url.lower():
                 return
             try:
-                found = find_download_url(await resp.json())
+                found = find_download_url(await resp.json(), strict="download" not in resp.url.lower())
             except Exception:
                 return
             if found:
@@ -641,8 +659,13 @@ class EnvatoBrowser:
 
         def watch(p):
             pages.append(p)
+            note(f"new tab {p.url}")
             p.on("download", on_download)
             p.on("response", lambda r: asyncio.ensure_future(inspect(r)))
+            p.on("requestfailed", lambda r: note(f"FAILED {r.method} {r.resource_type} {r.failure} {r.url[:200]}"))
+            p.on("console", lambda m: note(f"console.{m.type}: {m.text[:300]}") if m.type in ("error", "warning") else None)
+            p.on("pageerror", lambda e: note(f"pageerror: {str(e)[:300]}"))
+            p.on("framenavigated", lambda f: note(f"navigated {f.url[:200]}") if f == p.main_frame else None)
 
         ctx.on("page", watch)
         page = await ctx.new_page()
@@ -659,6 +682,8 @@ class EnvatoBrowser:
                 if subscribe_only:
                     raise DownloadFailed("This account doesn't have an active subscription for downloads")
                 raise DownloadFailed("Couldn't find the Download button on the item page")
+            _BLOCKING["paused"] += 1
+            clicked["at"] = time.monotonic()
             await button.click()
 
             deadline = time.monotonic() + 90
@@ -686,13 +711,15 @@ class EnvatoBrowser:
             else:
                 raise DownloadFailed("The download didn't start")
         except Exception as e:
-            await self._debug_snapshot(page, item_id)
+            await self._debug_snapshot(page, item_id, trace)
             if isinstance(e, (NotLoggedIn, DownloadFailed)):
                 if isinstance(e, NotLoggedIn):
                     self._login_cache = (time.monotonic(), False)
                 raise
             raise DownloadFailed(str(e).splitlines()[0][:300] if str(e) else type(e).__name__) from e
         finally:
+            if clicked["at"] is not None:
+                _BLOCKING["paused"] -= 1
             ctx.remove_listener("page", watch)
             for p in pages:
                 try:
@@ -832,11 +859,12 @@ class EnvatoBrowser:
         log.warning("%s", desc)
         return desc
 
-    async def _debug_snapshot(self, page, item_id: str) -> None:
+    async def _debug_snapshot(self, page, item_id: str, trace: list[str] | None = None) -> None:
         try:
             config.DEBUG_DIR.mkdir(parents=True, exist_ok=True)
-            await page.screenshot(path=str(config.DEBUG_DIR / "last-failure.png"), full_page=False)
             (config.DEBUG_DIR / "last-failure.txt").write_text(
-                f"{datetime.now(timezone.utc).isoformat()} item={item_id} url={page.url}\n")
+                f"{datetime.now(timezone.utc).isoformat()} item={item_id} url={page.url}\n"
+                + "".join(line + "\n" for line in trace or []), encoding="utf-8")
+            await page.screenshot(path=str(config.DEBUG_DIR / "last-failure.png"), full_page=False)
         except Exception:
             pass

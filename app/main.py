@@ -9,7 +9,7 @@ from pathlib import Path
 from urllib.parse import quote
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from pydantic import BaseModel, Field
 
@@ -260,6 +260,15 @@ def last_failure():
     if not f.exists():
         raise HTTPException(404, "No failures recorded")
     return FileResponse(f, headers={"Cache-Control": "no-store"})
+
+
+@app.get("/api/debug/last-failure.txt", dependencies=[Depends(require_auth)])
+def last_failure_text():
+    """What the page did after the Download click in the last failed download."""
+    f = config.DEBUG_DIR / "last-failure.txt"
+    if not f.exists():
+        raise HTTPException(404, "No failures recorded")
+    return PlainTextResponse(f.read_text(encoding="utf-8"), headers={"Cache-Control": "no-store"})
 
 
 @app.get("/api/item", dependencies=[Depends(require_auth)])
