@@ -153,7 +153,7 @@ MENU_TOGGLE_JS = r"""
   const mr = main.getBoundingClientRect();
   let c = main.parentElement, found = null, html = '';
   for (let depth = 0; c && depth < 4 && !found; c = c.parentElement, depth++) {
-    html = c.outerHTML;
+    if (!html || c.outerHTML.length < 3000) html = c.outerHTML;  // the closest wrapper that fits
     const cands = [...c.querySelectorAll('button, [role="button"], [aria-haspopup]')].filter(b => {
       if (b === main || main.contains(b) || b.contains(main)) return false;
       if (/^\s*download\b/i.test(b.innerText || '')) return false;

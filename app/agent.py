@@ -269,6 +269,8 @@ class AgentJobs:
                 raise RuntimeError(_cli_error(out, err))
             job["turns"] = data.get("num_turns")
             job["usage"] = {k: data.get(k) for k in ("total_cost_usd", "duration_api_ms") if k in data}
+            if isinstance(data.get("modelUsage"), dict):
+                job["models"] = sorted(data["modelUsage"])  # which Claude models answered
             if data.get("is_error") or not isinstance(data.get("structured_output"), dict):
                 raise RuntimeError(f"The agent stopped early ({data.get('subtype') or 'error'}): "
                                    f"{str(data.get('result') or '')[:300]}")
