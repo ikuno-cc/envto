@@ -1,5 +1,6 @@
 """HTTP API and dashboard."""
 import asyncio
+from typing import Literal
 import base64
 import logging
 import secrets
@@ -198,6 +199,9 @@ class DownloadIn(BaseModel):
     url: str = Field(min_length=10, max_length=500, description="Envato Elements item page URL")
     project_name: str = Field("", max_length=100, description="Project the licence is registered to")
     force: bool = Field(False, description="Download again even if the file is already stored")
+    size: Literal["smallest", "largest", "default"] | None = Field(
+        None, description="For items offered in several sizes (4K / 1080p video): which one. "
+                          "Leave out to use the DOWNLOAD_SIZE setting")
 
 
 async def _do_download(body: DownloadIn, request: Request) -> tuple[dict, bool]:
@@ -213,7 +217,8 @@ async def _do_download(body: DownloadIn, request: Request) -> tuple[dict, bool]:
     started = asyncio.Event()
     try:
         meta = await _unless_gone(request, browser.download(item_id, item_url, project,
-                                                            limit=not _internal(request), started=started),
+                                                            limit=not _internal(request), started=started,
+                                                            size=body.size),
                                   started=started)
     except Busy as e:
         raise _busy(e)

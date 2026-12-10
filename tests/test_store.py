@@ -115,3 +115,11 @@ def test_file_url_from_download_data():
     url = find_file_url_in_text(body)
     assert url.startswith("https://envato-elements-downloads.s3.amazonaws.com/x/photo.jpg?X-Amz-Signature=abc&response")
     assert find_file_url_in_text('["https://app.envato.com/a","https://cdn.example.com/thumb.webp"]') is None
+
+
+def test_option_megabytes():
+    from app.browser import option_megabytes
+    assert option_megabytes("4K (3840 x 2160 / 626 MB)") == 626
+    assert option_megabytes("1080P (1920 x 1080 / 9.3 MB)") == 9.3
+    assert option_megabytes("4K (3840 x 2160 / 1.2 GB)") == 1.2 * 1024
+    assert option_megabytes("Download 4K") is None

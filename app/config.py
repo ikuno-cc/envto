@@ -46,6 +46,11 @@ DOWNLOAD_TIMEOUT_SECONDS = _int("DOWNLOAD_TIMEOUT_SECONDS", 1800)
 BROWSER_IDLE_MINUTES = _int("BROWSER_IDLE_MINUTES", 10)  # close Chromium when unused, to free RAM
 
 # Optional CSS/Playwright selector overrides, for when Envato changes its page layout.
+# Items offered in several sizes (4K / 1080p video...): "smallest", "largest", or "default"
+# (whatever Envato has selected, usually the largest).
+DOWNLOAD_SIZE = os.environ.get("DOWNLOAD_SIZE", "smallest").strip().lower()
+if DOWNLOAD_SIZE not in ("smallest", "largest", "default"):
+    DOWNLOAD_SIZE = "smallest"
 DOWNLOAD_BUTTON_SELECTOR = os.environ.get("DOWNLOAD_BUTTON_SELECTOR", "").strip()
 PROJECT_INPUT_SELECTOR = os.environ.get("PROJECT_INPUT_SELECTOR", "").strip()
 CONFIRM_BUTTON_SELECTOR = os.environ.get("CONFIRM_BUTTON_SELECTOR", "").strip()

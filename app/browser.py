@@ -143,6 +143,45 @@ PICK_DOWNLOAD_JS = r"""
 """
 
 
+# The small arrow beside the picked Download button that opens the list of sizes
+# (4K / 1080p...) on the newer app; marked data-envdl-menu.
+MENU_TOGGLE_JS = r"""
+() => {
+  document.querySelectorAll('[data-envdl-menu]').forEach(x => x.removeAttribute('data-envdl-menu'));
+  const main = document.querySelector('[data-envdl-pick]');
+  if (!main) return false;
+  const mr = main.getBoundingClientRect();
+  let c = main.parentElement;
+  for (let depth = 0; c && depth < 3; c = c.parentElement, depth++) {
+    for (const b of c.querySelectorAll('button, [role="button"]')) {
+      if (b === main || main.contains(b) || b.contains(main) || (b.innerText || '').trim()) continue;
+      const r = b.getBoundingClientRect();
+      if (r.width < 1 || r.width > 80 || r.left < mr.right - 5) continue;
+      if (Math.abs((r.top + r.height / 2) - (mr.top + mr.height / 2)) > 10) continue;
+      b.setAttribute('data-envdl-menu', '1');
+      return true;
+    }
+  }
+  return false;
+}
+"""
+
+SIZE_RE = re.compile(r"([\d.,]+)\s*([KMGT])B\b", re.I)
+
+
+def option_megabytes(text: str) -> float | None:
+    """Size in MB named in a size option such as "1080P (1920 x 1080 / 9.3 MB)"."""
+    found = SIZE_RE.findall(text)
+    if not found:
+        return None
+    number, unit = found[-1]
+    try:
+        value = float(number.replace(",", ""))
+    except ValueError:
+        return None
+    return value * {"K": 1 / 1024, "M": 1, "G": 1024, "T": 1024 * 1024}[unit.upper()]
+
+
 # Text and preview media of an item page. The first <video>/<audio> in <main> is the
 # item's own preview; later ones belong to "similar items".
 ITEM_JS = r"""
@@ -623,7 +662,7 @@ class EnvatoBrowser:
     # ---- download -----------------------------------------------------------------
 
     async def download(self, item_id: str, item_url: str, project_name: str, limit: bool = True,
-                       started: asyncio.Event | None = None) -> dict:
+                       started: asyncio.Event | None = None, size: str | None = None) -> dict:
         """Download one item into FILES_DIR/<item_id>/ and return its metadata.
 
         `started` is set once it's past the queue and pacing, when the site is about to be used:
@@ -638,11 +677,11 @@ class EnvatoBrowser:
                 started.set()
             store.mark_download_started()
             try:
-                return await self._download(item_id, item_url, project_name)
+                return await self._download(item_id, item_url, project_name, size or config.DOWNLOAD_SIZE)
             finally:
                 self.last_used = time.monotonic()
 
-    async def _download(self, item_id: str, item_url: str, project_name: str) -> dict:
+    async def _download(self, item_id: str, item_url: str, project_name: str, size: str = "default") -> dict:
         ctx = self.context
         loop = asyncio.get_running_loop()
         got_download: asyncio.Future = loop.create_future()
@@ -718,7 +757,12 @@ class EnvatoBrowser:
                 raise DownloadFailed("Couldn't find the Download button on the item page")
             _BLOCKING["paused"] += 1
             clicked["at"] = time.monotonic()
-            await button.click()
+            # Choosing a size from the list starts the download; with no list, the button does.
+            quality = await self._pick_size(page, size) if size in ("smallest", "largest") else None
+            if quality is None:
+                await button.click()
+            else:
+                note(f"picked size: {quality}")
 
             deadline = time.monotonic() + 90
             dialog_attempts = 0
@@ -767,6 +811,7 @@ class EnvatoBrowser:
             "filename": filename,
             "size": (dest / filename).stat().st_size,
             "project_name": project_name,
+            **({"quality": quality} if quality else {}),
             "downloaded_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         }
         store.save_meta(meta)
@@ -795,6 +840,46 @@ class EnvatoBrowser:
                 return page.locator("[data-envdl-pick]").first, False
             await page.wait_for_timeout(1000)
         return None, bool(result.get("subscribe"))
+
+    async def _pick_size(self, page, size: str) -> str | None:
+        """Open the Download button's list of sizes, if it has one, and click the smallest (or
+        largest) option, which starts the download. Returns the option's text, or None when
+        there's no list to choose from (then the Download button itself is clicked)."""
+        try:
+            if not await page.evaluate(MENU_TOGGLE_JS):
+                return None
+        except Exception:
+            return None
+        toggle = page.locator("[data-envdl-menu]").first
+        options = page.locator('[role="menuitem"], [role="menuitemradio"], [role="menuitemcheckbox"], '
+                               '[role="option"]').filter(has_text=SIZE_RE)
+        for _ in range(3):  # the page may not react to the first click while it's still loading
+            try:
+                await toggle.click(timeout=5000)
+                await options.first.wait_for(state="visible", timeout=3000)
+                break
+            except Exception:
+                continue
+        else:
+            return None
+        choices = []
+        for i in range(await options.count()):
+            try:
+                if not await options.nth(i).is_visible():
+                    continue
+                text = " ".join((await options.nth(i).inner_text()).split())
+            except Exception:
+                continue
+            mb = option_megabytes(text)
+            if mb is not None:
+                choices.append((mb, i, text))
+        if not choices:
+            await page.keyboard.press("Escape")
+            return None
+        mb, i, text = (min if size == "smallest" else max)(choices)
+        log.info("Downloading the %s size: %s", size, text)
+        await options.nth(i).click()
+        return text
 
     @staticmethod
     async def _shows_paywall(page) -> bool:

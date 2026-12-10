@@ -17,7 +17,7 @@ class FakeBrowser:
         import asyncio
         self.lock = asyncio.Lock()
 
-    async def download(self, item_id, item_url, project_name, limit=True, started=None):
+    async def download(self, item_id, item_url, project_name, limit=True, started=None, size=None):
         if started is not None:
             started.set()
         self.calls.append((item_id, item_url, project_name))
