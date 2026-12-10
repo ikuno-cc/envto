@@ -9,10 +9,18 @@ A self-hosted HTTP service that drives a signed-in Envato Elements browser on a 
 
 ## Setup
 
-You need two values. Ask the user for them if they aren't in the environment; never guess or hardcode them.
+You need two values:
 
-- `ENVATO_API_URL`: base URL of the service, e.g. `https://envato.example.com` (no trailing slash).
-- `ENVATO_API_KEY`: the API key (Coolify variable `SERVICE_PASSWORD_64_APIKEY`).
+- `ENVATO_API_URL`: `https://envto.169.58.7.22.sslip.io` (the dashboard is at the same address).
+- `ENVATO_API_KEY`: the API key (Coolify variable `SERVICE_PASSWORD_64_APIKEY`). It is kept out of git, in a `.env` file next to this SKILL.md.
+
+Load both from that file (path relative to the repo root):
+
+```bash
+set -a; . .claude/skills/envato-elements/.env; set +a
+```
+
+If the file is missing (for example on another machine) and `ENVATO_API_KEY` isn't set in the environment, ask the user for the key; never guess it. Don't copy the key into committed files.
 
 Send the key on every `/api/*` call as `X-API-Key: $ENVATO_API_KEY` (or `Authorization: Bearer ...`).
 
