@@ -269,6 +269,25 @@ def find_download_url(data, strict: bool = False) -> str | None:
     return None
 
 
+FILE_URL_RE = re.compile(r"""https?://[^\s"'<>\\]+""")
+
+
+def find_file_url_in_text(text: str) -> str | None:
+    """Pick the file link out of a non-JSON reply, such as the newer app's download.data
+    (a React Router data stream): a signed link, or one that names itself a download."""
+    text = text.replace("\\u0026", "&").replace("\\/", "/")
+    best = None
+    for url in FILE_URL_RE.findall(text):
+        host = urlparse(url).netloc.lower()
+        if host.endswith(("app.envato.com", "elements.envato.com")) or TRACKER_RE.search(url):
+            continue
+        if re.search(r"X-Amz-Signature|Signature=|response-content-disposition|[?&]token=|Expires=", url, re.I):
+            return url
+        if best is None and re.search(r"download|\.(zip|jpe?g|png|mp4|mov|wav|mp3|otf|ttf)(\?|$)", url, re.I):
+            best = url
+    return best
+
+
 def filename_from_response(headers: dict, url: str) -> str:
     cd = headers.get("content-disposition", "")
     m = re.search(r"filename\*=(?:UTF-8'')?([^;]+)", cd, re.I) or re.search(r'filename="?([^";]+)"?', cd, re.I)
@@ -642,8 +661,23 @@ class EnvatoBrowser:
 
         async def inspect(resp):
             ctype = resp.headers.get("content-type") or ""
-            if resp.request.resource_type not in ("image", "font", "stylesheet", "script"):
+            if resp.request.resource_type not in ("image", "font", "stylesheet", "script") \
+                    and not TRACKER_RE.search(resp.url):
                 note(f"{resp.status} {resp.request.method} {resp.request.resource_type} {ctype[:40]} {resp.url[:200]}")
+            # The newer app asks for the file with POST /download.data and gets a React Router
+            # data stream (not JSON) back.
+            if "url" not in sniffed and clicked["at"] is not None and "download.data" in resp.url:
+                try:
+                    body = await resp.text()
+                except Exception as e:
+                    note(f"  couldn't read the reply: {e}")
+                    return
+                note(f"  reply: {body[:3000]}")
+                found = find_file_url_in_text(body)
+                if found:
+                    sniffed["url"] = found
+                    sniffed["at"] = time.monotonic()
+                return
             if "url" in sniffed or "json" not in ctype:
                 return
             # Before the click only the site's own download calls count; after it, any JSON reply.
@@ -691,7 +725,7 @@ class EnvatoBrowser:
             while not got_download.done():
                 if time.monotonic() > deadline:
                     break
-                if "url" in sniffed and time.monotonic() - sniffed["at"] > 10:
+                if "url" in sniffed and time.monotonic() - sniffed["at"] > 5:
                     break  # the site handed out a file URL but the browser didn't start a download
                 if await self._shows_paywall(page):
                     raise DownloadFailed("Envato asked to subscribe: the signed-in account doesn't have an "

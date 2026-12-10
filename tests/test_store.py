@@ -105,3 +105,13 @@ def test_is_login_url():
     assert is_login_url("https://account.envato.com/sign_in?to=elements")
     assert is_login_url("https://elements.envato.com/sign-in")
     assert not is_login_url("https://elements.envato.com/account/downloads")
+
+
+def test_file_url_from_download_data():
+    from app.browser import find_file_url_in_text
+    body = ('[{"_1":2},"routes/download",{"_3":4},"downloadUrl",'
+            '"https://envato-elements-downloads.s3.amazonaws.com/x/photo.jpg?X-Amz-Signature=abc\\u0026response-content-disposition=attachment",'
+            '"https://app.envato.com/search/photos/x","https://browser-intake-datadoghq.com/api"]')
+    url = find_file_url_in_text(body)
+    assert url.startswith("https://envato-elements-downloads.s3.amazonaws.com/x/photo.jpg?X-Amz-Signature=abc&response")
+    assert find_file_url_in_text('["https://app.envato.com/a","https://cdn.example.com/thumb.webp"]') is None
