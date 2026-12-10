@@ -17,7 +17,7 @@ class FakeBrowser:
         import asyncio
         self.lock = asyncio.Lock()
 
-    async def download(self, item_id, item_url, project_name, limit=True, started=None, size=None):
+    async def download(self, item_id, item_url, project_name, limit=True, started=None, size=None, max_seconds=None):
         if started is not None:
             started.set()
         self.calls.append((item_id, item_url, project_name))
@@ -31,10 +31,10 @@ class FakeBrowser:
         store.save_meta(meta)
         return meta
 
-    async def search(self, q, category, page, limit=True):
+    async def search(self, q, category, page, limit=True, max_seconds=None):
         return [{"id": "ABC1234", "url": "https://elements.envato.com/x-ABC1234", "title": q, "thumbnail": None}]
 
-    async def search_cached(self, q, category, page, limit=True):
+    async def search_cached(self, q, category, page, limit=True, max_seconds=None):
         if self.error:
             raise self.error
         return await self.search(q, category, page, limit)

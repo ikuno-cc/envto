@@ -166,6 +166,18 @@ MENU_TOGGLE_JS = r"""
 }
 """
 
+# The length line in a stock video's details ("61 seconds"): a short element of its own.
+VIDEO_SECONDS_JS = r"""
+() => {
+  for (const e of document.querySelectorAll('span, div, p, li, dd, td')) {
+    if (e.children.length > 1) continue;
+    const t = (e.innerText || '').trim();
+    if (/^\d+\s+seconds?$/i.test(t) && e.getBoundingClientRect().width > 0) return t;
+  }
+  return null;
+}
+"""
+
 SIZE_RE = re.compile(r"([\d.,]+)\s*([KMGT])B\b", re.I)
 
 
@@ -556,28 +568,33 @@ class EnvatoBrowser:
             pass
 
     @staticmethod
-    def _app_search_url(query: str, category: str, page_no: int) -> str:
-        """Search URL on Envato's newer app, where signed-in accounts are redirected."""
+    def _app_search_url(query: str, category: str, page_no: int, max_seconds: int = 0) -> str:
+        """Search URL on Envato's newer app, where signed-in accounts are redirected.
+        max_seconds: for stock video, only clips up to this long (Envato's Length filter)."""
         term = quote_plus(query.strip())
         if category == "all":
             url = f"{APP_BASE}/search/all?term={term}"
         else:
             url = f"{APP_BASE}/search?itemType={'stock-video' if category == 'video' else category}&term={term}"
+            if category == "video" and max_seconds > 0:
+                url += f"&filter.min_media_length=0&filter.max_media_length={max_seconds}"
         return url + (f"&page={page_no}" if page_no > 1 else "")
 
     async def search_cached(self, query: str, category: str = "all", page_no: int = 1,
-                            limit: bool = True) -> list[dict]:
+                            limit: bool = True, max_seconds: int | None = None) -> list[dict]:
         """search(), answered from memory for a few minutes, with identical searches that are
         running at the same time sharing one browser run. The run is dropped when every
         request waiting for it has gone away."""
-        key = (" ".join(query.lower().split()), category, page_no)
+        if max_seconds is None:
+            max_seconds = config.MAX_VIDEO_SECONDS
+        key = (" ".join(query.lower().split()), category, page_no, max_seconds if category == "video" else 0)
         now = time.monotonic()
         hit = self._search_cache.get(key)
         if hit and hit[0] > now:
             return hit[1]
         entry = self._inflight.get(key)
         if entry is None:
-            task = asyncio.create_task(self.search(query, category, page_no, limit=limit))
+            task = asyncio.create_task(self.search(query, category, page_no, limit=limit, max_seconds=max_seconds))
             entry = self._inflight[key] = {"task": task, "users": 0}
 
             def finished(t: asyncio.Task, key=key, entry=entry) -> None:
@@ -598,12 +615,15 @@ class EnvatoBrowser:
             if entry["users"] == 0 and not entry["task"].done():
                 entry["task"].cancel()  # everyone who wanted it has gone
 
-    async def search(self, query: str, category: str = "all", page_no: int = 1, limit: bool = True) -> list[dict]:
+    async def search(self, query: str, category: str = "all", page_no: int = 1, limit: bool = True,
+                     max_seconds: int | None = None) -> list[dict]:
+        if max_seconds is None:
+            max_seconds = config.MAX_VIDEO_SECONDS
         slug = quote(re.sub(r"\s+", "-", query.strip().lower()), safe="-")
         url = f"{config.ENVATO_BASE}/{CATEGORIES[category]}/{slug}"
         if page_no > 1:
             url += f"/pg-{page_no}"
-        app_url = self._app_search_url(query, category, page_no)
+        app_url = self._app_search_url(query, category, page_no, max_seconds)
         async with self._slot(limit):
             await self.ensure_started()
             page = await self.context.new_page()
@@ -662,7 +682,8 @@ class EnvatoBrowser:
     # ---- download -----------------------------------------------------------------
 
     async def download(self, item_id: str, item_url: str, project_name: str, limit: bool = True,
-                       started: asyncio.Event | None = None, size: str | None = None) -> dict:
+                       started: asyncio.Event | None = None, size: str | None = None,
+                       max_seconds: int | None = None) -> dict:
         """Download one item into FILES_DIR/<item_id>/ and return its metadata.
 
         `started` is set once it's past the queue and pacing, when the site is about to be used:
@@ -677,11 +698,13 @@ class EnvatoBrowser:
                 started.set()
             store.mark_download_started()
             try:
-                return await self._download(item_id, item_url, project_name, size or config.DOWNLOAD_SIZE)
+                return await self._download(item_id, item_url, project_name, size or config.DOWNLOAD_SIZE,
+                                            config.MAX_VIDEO_SECONDS if max_seconds is None else max_seconds)
             finally:
                 self.last_used = time.monotonic()
 
-    async def _download(self, item_id: str, item_url: str, project_name: str, size: str = "default") -> dict:
+    async def _download(self, item_id: str, item_url: str, project_name: str, size: str = "default",
+                        max_seconds: int = 0) -> dict:
         ctx = self.context
         loop = asyncio.get_running_loop()
         got_download: asyncio.Future = loop.create_future()
@@ -755,6 +778,11 @@ class EnvatoBrowser:
                 if subscribe_only:
                     raise DownloadFailed("This account doesn't have an active subscription for downloads")
                 raise DownloadFailed("Couldn't find the Download button on the item page")
+            if max_seconds > 0 and "/stock-video/" in item_url:
+                seconds = await self._video_seconds(page)
+                if seconds is not None and seconds > max_seconds:
+                    raise DownloadFailed(f"This video is {seconds} seconds long; the limit is {max_seconds} "
+                                         "seconds (MAX_VIDEO_SECONDS). Pick a shorter one.")
             _BLOCKING["paused"] += 1
             clicked["at"] = time.monotonic()
             # Choosing a size from the list starts the download; with no list, the button does.
@@ -840,6 +868,16 @@ class EnvatoBrowser:
                 return page.locator("[data-envdl-pick]").first, False
             await page.wait_for_timeout(1000)
         return None, bool(result.get("subscribe"))
+
+    @staticmethod
+    async def _video_seconds(page) -> int | None:
+        """A stock video's length from its page, which lists it as e.g. "61 seconds"."""
+        try:
+            text = await page.evaluate(VIDEO_SECONDS_JS)
+        except Exception:
+            return None
+        m = re.fullmatch(r"(\d+)\s+seconds?", text or "", re.I)
+        return int(m.group(1)) if m else None
 
     async def _pick_size(self, page, size: str) -> str | None:
         """Open the Download button's list of sizes, if it has one, and click the smallest (or

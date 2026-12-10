@@ -46,6 +46,8 @@ DOWNLOAD_TIMEOUT_SECONDS = _int("DOWNLOAD_TIMEOUT_SECONDS", 1800)
 BROWSER_IDLE_MINUTES = _int("BROWSER_IDLE_MINUTES", 10)  # close Chromium when unused, to free RAM
 
 # Optional CSS/Playwright selector overrides, for when Envato changes its page layout.
+# Longest stock video searched for and downloaded, in seconds (0 = any length).
+MAX_VIDEO_SECONDS = _int("MAX_VIDEO_SECONDS", 29)
 # Items offered in several sizes (4K / 1080p video...): "smallest", "largest", or "default"
 # (whatever Envato has selected, usually the largest).
 DOWNLOAD_SIZE = os.environ.get("DOWNLOAD_SIZE", "smallest").strip().lower()

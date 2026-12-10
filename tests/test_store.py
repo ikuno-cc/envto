@@ -123,3 +123,11 @@ def test_option_megabytes():
     assert option_megabytes("1080P (1920 x 1080 / 9.3 MB)") == 9.3
     assert option_megabytes("4K (3840 x 2160 / 1.2 GB)") == 1.2 * 1024
     assert option_megabytes("Download 4K") is None
+
+
+def test_video_search_url_has_length_limit():
+    from app.browser import EnvatoBrowser
+    url = EnvatoBrowser._app_search_url("city skyline", "video", 1, 29)
+    assert "itemType=stock-video" in url and "filter.min_media_length=0&filter.max_media_length=29" in url
+    assert "media_length" not in EnvatoBrowser._app_search_url("city", "video", 1, 0)
+    assert "media_length" not in EnvatoBrowser._app_search_url("city", "photos", 1, 29)

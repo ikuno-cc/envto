@@ -15,7 +15,7 @@ def make(monkeypatch, max_queue=2):
     b.runs = 0
     b.gate = asyncio.Event()
 
-    async def fake_search(query, category="all", page_no=1, limit=True):
+    async def fake_search(query, category="all", page_no=1, limit=True, max_seconds=None):
         async with b._slot(limit):
             b.runs += 1
             await b.gate.wait()

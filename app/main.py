@@ -178,11 +178,14 @@ async def status(check: bool = False):
 
 @app.get("/api/search", dependencies=[Depends(require_auth)])
 async def search(request: Request, q: str = Query(min_length=1, max_length=120), type: str = "all",
-                 page: int = Query(1, ge=1, le=50)):
+                 page: int = Query(1, ge=1, le=50),
+                 max_seconds: int | None = Query(None, ge=0, le=3600, description=(
+                     "Videos: longest clip in seconds (0 = any). Leave out to use MAX_VIDEO_SECONDS"))):
     if type not in CATEGORIES:
         raise HTTPException(422, f"type must be one of: {', '.join(CATEGORIES)}")
     try:
-        items = await _unless_gone(request, browser.search_cached(q, type, page, limit=not _internal(request)))
+        items = await _unless_gone(request, browser.search_cached(q, type, page, limit=not _internal(request),
+                                                                     max_seconds=max_seconds))
     except Busy as e:
         raise _busy(e)
     except HTTPException:
@@ -202,6 +205,8 @@ class DownloadIn(BaseModel):
     size: Literal["smallest", "largest", "default"] | None = Field(
         None, description="For items offered in several sizes (4K / 1080p video): which one. "
                           "Leave out to use the DOWNLOAD_SIZE setting")
+    max_seconds: int | None = Field(None, ge=0, le=3600, description=(
+        "Videos: refuse a clip longer than this many seconds (0 = any). Leave out to use MAX_VIDEO_SECONDS"))
 
 
 async def _do_download(body: DownloadIn, request: Request) -> tuple[dict, bool]:
@@ -218,7 +223,7 @@ async def _do_download(body: DownloadIn, request: Request) -> tuple[dict, bool]:
     try:
         meta = await _unless_gone(request, browser.download(item_id, item_url, project,
                                                             limit=not _internal(request), started=started,
-                                                            size=body.size),
+                                                            size=body.size, max_seconds=body.max_seconds),
                                   started=started)
     except Busy as e:
         raise _busy(e)
