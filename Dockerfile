@@ -21,6 +21,9 @@ COPY requirements.txt .
 RUN pip install -r requirements.txt \
     # Chromium + system libs for Scrapling's browser
     && scrapling install \
+    # Scrapling launches through patchright, whose Chromium build can differ from the
+    # Playwright one `scrapling install` fetches: install the build patchright expects too.
+    && python -m patchright install chromium \
     && rm -rf /var/lib/apt/lists/*
 
 COPY app ./app
