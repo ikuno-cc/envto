@@ -119,7 +119,9 @@ async def download_item(url: str) -> str:
     if JOB_FILE:
         with open(JOB_FILE, "a", encoding="utf-8") as f:
             f.write(json.dumps(meta) + "\n")
-    return f"Downloaded {meta['filename']} ({meta['size']} bytes) for item {meta['item_id']}."
+    size = (f" The service picked the {meta['quality']} version, not the item's largest; say so if you "
+            "mention the resolution.") if meta.get("quality") else ""
+    return f"Downloaded {meta['filename']} ({meta['size']} bytes) for item {meta['item_id']}.{size}"
 
 
 if __name__ == "__main__":
