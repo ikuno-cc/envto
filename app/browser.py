@@ -138,6 +138,19 @@ ITEM_JS = r"""
 """
 
 
+# Cookie-consent walls (shown to visitors from the EU/UK, e.g. a server hosted there).
+# Envato uses Cookiebot and Ketch; the text match covers other tools and wording changes.
+CONSENT_SELECTORS = (
+    "#CybotCookiebotDialogBodyLevelButtonLevelOptinAllowAll",
+    "#CybotCookiebotDialogBodyButtonAccept",
+    "#CybotCookiebotDialogBodyLevelButtonAccept",
+    "#lanyard_root button[aria-label*='Accept' i]",
+    "#onetrust-accept-btn-handler",
+)
+CONSENT_TEXT_RE = re.compile(
+    r"^\s*(accept|allow|agree|i agree|ok|okay|got it)( all)?( cookies)?( and (continue|close))?\s*$", re.I)
+
+
 class NotLoggedIn(Exception):
     pass
 
@@ -270,7 +283,7 @@ class EnvatoBrowser:
             await self.ensure_started()
             page = await self.context.new_page()
             try:
-                await page.goto(f"{config.ENVATO_BASE}/account/downloads", wait_until="domcontentloaded", timeout=45000)
+                await self._open(page, f"{config.ENVATO_BASE}/account/downloads")
                 await page.wait_for_timeout(2500)
                 ok = not is_login_url(page.url) and not await self._shows_sign_in(page)
             finally:
@@ -291,6 +304,56 @@ class EnvatoBrowser:
                 pass
         return False
 
+    # ---- cookie consent -----------------------------------------------------------
+
+    @staticmethod
+    async def _accept_consent(page, wait_ms: int = 2500) -> bool:
+        """Click through a cookie-consent dialog if one is showing. True if it clicked."""
+        deadline = time.monotonic() + wait_ms / 1000
+        while True:
+            for frame in page.frames:  # some consent tools render inside an iframe
+                for sel in CONSENT_SELECTORS:
+                    try:
+                        loc = frame.locator(sel).first
+                        if await loc.is_visible(timeout=50):
+                            await loc.click(timeout=3000)
+                            log.info("Accepted cookie consent (%s)", sel)
+                            await page.wait_for_timeout(1500)
+                            return True
+                    except Exception:
+                        pass
+                try:
+                    btn = frame.get_by_role("button", name=CONSENT_TEXT_RE)
+                    for i in range(min(await btn.count(), 5)):
+                        b = btn.nth(i)
+                        if await b.is_visible(timeout=50):
+                            label = (await b.inner_text()).strip()
+                            await b.click(timeout=3000)
+                            log.info("Accepted cookie consent (button %r)", label)
+                            await page.wait_for_timeout(1500)
+                            return True
+                except Exception:
+                    pass
+            if time.monotonic() >= deadline:
+                return False
+            await page.wait_for_timeout(500)
+
+    async def _open(self, page, url: str, timeout: int = 45000) -> None:
+        """Go to an Envato page and get past a cookie-consent wall if one shows up."""
+        await page.goto(url, wait_until="domcontentloaded", timeout=timeout)
+        try:  # once a choice is stored, only take a quick look instead of waiting for a dialog
+            decided = any(c["name"] == "CookieConsent" for c in await self.context.cookies(url))
+        except Exception:
+            decided = False
+        if await self._accept_consent(page, wait_ms=0 if decided else 2500):
+            await self.save_state()  # keep the choice so the wall doesn't come back
+            if page.url.split("?")[0].rstrip("/") != url.split("?")[0].rstrip("/") and not is_login_url(page.url):
+                # A full-page consent wall may leave us elsewhere; go back to what we asked for.
+                try:
+                    await page.goto(url, wait_until="domcontentloaded", timeout=timeout)
+                except Exception:
+                    pass
+
     # ---- search -------------------------------------------------------------------
 
     async def search(self, query: str, category: str = "all", page_no: int = 1) -> list[dict]:
@@ -302,13 +365,15 @@ class EnvatoBrowser:
             await self.ensure_started()
             page = await self.context.new_page()
             try:
-                await page.goto(url, wait_until="domcontentloaded", timeout=45000)
+                await self._open(page, url)
                 try:
                     await page.wait_for_load_state("networkidle", timeout=8000)
                 except Exception:
                     pass  # pages with streaming previews never go idle; what's rendered is enough
                 items = await page.evaluate(SEARCH_JS)
-                if not items:  # results can render late on a slow machine
+                if not items:  # results can render late on a slow machine, or behind a late consent dialog
+                    if await self._accept_consent(page, wait_ms=1000):
+                        await self.save_state()
                     try:
                         await page.wait_for_function(f"() => ({SEARCH_JS})().length > 0", timeout=15000)
                     except Exception:
@@ -332,7 +397,7 @@ class EnvatoBrowser:
             page = await self.context.new_page()
             try:
                 await page.set_viewport_size({"width": 1280, "height": 900})
-                await page.goto(item_url, wait_until="domcontentloaded", timeout=45000)
+                await self._open(page, item_url)
                 try:
                     await page.wait_for_load_state("networkidle", timeout=6000)
                 except Exception:
@@ -395,7 +460,7 @@ class EnvatoBrowser:
         if page not in pages:
             watch(page)
         try:
-            await page.goto(item_url, wait_until="domcontentloaded", timeout=60000)
+            await self._open(page, item_url, timeout=60000)
             if is_login_url(page.url):
                 raise NotLoggedIn()
             button, subscribe_only = await self._find_download_button(page, item_id)
@@ -554,7 +619,10 @@ class EnvatoBrowser:
             pass
         blocked = re.search(r"just a moment|attention required|verify you are human|access denied|captcha|"
                             r"unusual traffic|blocked|cloudflare", f"{title} {text}", re.I)
-        kind = "Envato blocked or challenged the server's browser" if blocked else "Envato didn't show search results"
+        consent = re.search(r"cookie|consent", f"{title} {text}", re.I)
+        kind = ("Envato blocked or challenged the server's browser" if blocked else
+                "Envato showed a cookie-consent page the browser couldn't get past" if consent else
+                "Envato didn't show search results")
         desc = f"{kind} (page {page.url!r}, title {title!r}, text {text!r})"
         log.warning("%s", desc)
         return desc
