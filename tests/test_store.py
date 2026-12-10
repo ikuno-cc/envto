@@ -18,7 +18,18 @@ def test_parse_item_url(url, item_id):
     assert canonical.startswith("https://elements.envato.com/") and canonical.endswith(item_id)
 
 
+def test_parse_app_item_url():
+    uid = "701e7424-c333-4c95-a48a-8430ef9c1fc1"
+    got_id, canonical = store.parse_item_url(f"https://app.envato.com/search/stock-video/{uid}?itemType=stock-video&term=city")
+    assert got_id == uid
+    assert canonical == f"https://app.envato.com/search/stock-video/{uid}"
+    assert store.item_dir(uid).name == uid
+
+
 @pytest.mark.parametrize("url", [
+    "https://app.envato.com/search?itemType=photos&term=city",
+    "https://app.envato.com/search/photos/../../etc",
+    "https://app.envato.com.evil.com/search/photos/701e7424-c333-4c95-a48a-8430ef9c1fc1",
     "https://evil.example.com/item-ABCD123",
     "https://elements.envato.com.evil.com/item-ABCD123",
     "https://elements.envato.com/stock-video",

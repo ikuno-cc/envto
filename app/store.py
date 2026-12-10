@@ -14,7 +14,9 @@ from urllib.parse import urlparse
 from app import config
 
 ITEM_URL_RE = re.compile(r"-([A-Z0-9]{6,10})/?$")
-ITEM_ID_RE = re.compile(r"^[A-Z0-9]{6,10}$")
+# Envato's newer app (app.envato.com, where signed-in accounts are sent) names items by UUID.
+APP_ITEM_URL_RE = re.compile(r"^/search/([a-z0-9-]+)/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/?$")
+ITEM_ID_RE = re.compile(r"^([A-Z0-9]{6,10}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$")
 SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._ -]+")
 
 
@@ -23,12 +25,17 @@ class InvalidItem(ValueError):
 
 
 def parse_item_url(url: str) -> tuple[str, str]:
-    """Return (item_id, canonical_url) for an Envato Elements item URL."""
+    """Return (item_id, canonical_url) for an Envato Elements item URL (classic site or app.envato.com)."""
     url = (url or "").strip()
     if not url.startswith(("http://", "https://")):
         url = "https://" + url
     p = urlparse(url)
     host = (p.hostname or "").lower()
+    if host == "app.envato.com":
+        m = APP_ITEM_URL_RE.match(p.path)
+        if not m:
+            raise InvalidItem("Couldn't find an item ID in that URL; paste the item's page URL")
+        return m.group(2), f"https://app.envato.com/search/{m.group(1)}/{m.group(2)}"
     if host not in ("elements.envato.com", "www.elements.envato.com"):
         raise InvalidItem("Not an Envato Elements URL")
     path = p.path.rstrip("/")

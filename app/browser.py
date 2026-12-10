@@ -71,6 +71,24 @@ SEARCH_JS = r"""
       preview: prev.preview || (preview && preview.getAttribute('src')) || null,
     });
   }
+  // Envato's newer app (signed-in accounts are redirected there): cards link to
+  // /search/<type>/<uuid> and carry the title in data attributes.
+  const appRe = /^https:\/\/app\.envato\.com\/search\/([a-z0-9-]+)\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\/?(?:[?#].*)?$/;
+  for (const a of document.querySelectorAll('a[href*="/search/"]')) {
+    const m = a.href.match(appRe);
+    if (!m || seen.has(m[2])) continue;
+    const card = a.parentElement && a.parentElement.parentElement || a;
+    const img = a.querySelector('img') || card.querySelector('img');
+    const video = card.querySelector('video');
+    const caption = (card.innerText || '').trim().split('\n')[0].replace(/^\d+:\d+\s*•\s*/, '');
+    seen.set(m[2], {
+      id: m[2],
+      url: `https://app.envato.com/search/${m[1]}/${m[2]}`,
+      title: a.getAttribute('data-analytics-item_title') || caption || '',
+      thumbnail: img ? (img.currentSrc || img.getAttribute('src') || firstSrc(img.getAttribute('srcset'))) : null,
+      preview: video ? (video.currentSrc || video.getAttribute('src') || null) : null,
+    });
+  }
   return [...seen.values()];
 }
 """
@@ -81,7 +99,8 @@ SEARCH_JS = r"""
 PICK_DOWNLOAD_JS = r"""
 (itemId) => {
   document.querySelectorAll('[data-envdl-pick]').forEach(x => x.removeAttribute('data-envdl-pick'));
-  const isItemLink = a => /-[A-Z0-9]{6,10}\/?$/.test(a.pathname);
+  // Classic item links end in -<ID>; the newer app's are /search/<type>/<uuid>.
+  const isItemLink = a => /-[A-Z0-9]{6,10}\/?$/.test(a.pathname) || /^\/search\/[a-z0-9-]+\/[0-9a-f-]{36}\/?$/.test(a.pathname);
   const cands = [];
   for (const e of document.querySelectorAll('button, a, [role="button"]')) {
     const text = (e.innerText || '').trim();
@@ -95,13 +114,16 @@ PICK_DOWNLOAD_JS = r"""
     for (let c = e.parentElement; c && c !== document.body; c = c.parentElement) {
       if (c.getBoundingClientRect().height > 400) break;
       const links = [...c.querySelectorAll('a[href]')].filter(isItemLink);
-      if (links.some(a => !a.pathname.replace(/\/$/, '').endsWith('-' + itemId))) { other = true; break; }
+      const own = a => { const p = a.pathname.replace(/\/$/, ''); return p.endsWith('-' + itemId) || p.endsWith('/' + itemId); };
+      if (links.some(a => !own(a))) { other = true; break; }
       if (links.length) break;
     }
     if (other) continue;
-    cands.push({ e, y: r.top + window.scrollY, labelled: text.length > 0 });
+    // The newer app labels the item's own button with its size or quality ("Download 591MB", "Download 4K").
+    const sized = /^download\s+([\d.,]+\s*[KMGT]?B|\d+K|HD|SD)\b/i.test(text);
+    cands.push({ e, y: r.top + window.scrollY, labelled: text.length > 0, sized });
   }
-  cands.sort((a, b) => (b.labelled - a.labelled) || (a.y - b.y));
+  cands.sort((a, b) => (b.sized - a.sized) || (b.labelled - a.labelled) || (a.y - b.y));
   if (!cands.length) {
     return { found: false, subscribe: !!document.querySelector('[data-testid="subscribe-cta-button"]') };
   }
@@ -116,8 +138,19 @@ PICK_DOWNLOAD_JS = r"""
 ITEM_JS = r"""
 () => {
   const meta = n => (document.querySelector(`meta[property="${n}"],meta[name="${n}"]`) || {}).content || null;
-  const main = document.querySelector('main') || document.body;
-  let text = main.innerText || '';
+  let main = document.querySelector('main');
+  let panel = null;
+  if (!main) {
+    // Newer app (app.envato.com): no <main>; the item's details sit in a panel around its
+    // own Download button, which comes before the related items' buttons.
+    const dl = [...document.querySelectorAll('button')].find(b => /^download\b/i.test((b.innerText || '').trim()));
+    for (let e = dl && dl.parentElement; e && e !== document.body; e = e.parentElement) {
+      if (e.getBoundingClientRect().height > 1000) break;
+      panel = e;
+    }
+    main = document.body;
+  }
+  let text = (panel || main).innerText || '';
   for (const stop of ['\nSimilar ', '\nMore from ', '\nMore from this series']) {
     const i = text.indexOf(stop);
     if (i > 200) text = text.slice(0, i);
@@ -127,10 +160,14 @@ ITEM_JS = r"""
     .join('\n').replace(/\n{3,}/g, '\n\n').trim().slice(0, 3000);
   const video = main.querySelector('video');
   const audio = [...document.querySelectorAll('audio, audio source')].map(a => a.src).filter(Boolean);
+  const bigImg = [...document.querySelectorAll('img')].find(i => i.getBoundingClientRect().width > 300);
   return {
-    title: (document.querySelector('h1') || {}).innerText || meta('og:title'),
+    title: (document.querySelector('h1') || {}).innerText || meta('og:title') ||
+           document.title.replace(/\s+-\s+[^-]+\s+-\s+Envato\s*$/, '') || null,
     text,
-    image: meta('og:image'),
+    // Without og:image the first big picture is the item's for photos/graphics; video pages
+    // show other items' covers too, and their preview video is used instead.
+    image: meta('og:image') || (panel && bigImg && !main.querySelector('video') ? (bigImg.currentSrc || bigImg.src) : null),
     preview_video: video ? (video.currentSrc || video.src || (video.querySelector('source') || {}).src || null) : null,
     preview_audio: audio.find(u => /\.mp3(\?|$)/.test(u)) || audio[0] || null,
   };
