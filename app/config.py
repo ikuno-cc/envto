@@ -33,7 +33,14 @@ DEFAULT_PROJECT_NAME = os.environ.get("DEFAULT_PROJECT_NAME", "").strip() or "AP
 MIN_SECONDS_BETWEEN_DOWNLOADS = _int("MIN_SECONDS_BETWEEN_DOWNLOADS", 15)
 MAX_DOWNLOADS_PER_DAY = _int("MAX_DOWNLOADS_PER_DAY", 100)  # 0 = no daily cap
 
-FILE_TTL_HOURS = _int("FILE_TTL_HOURS", 24)  # downloaded files are deleted after this; 0 = keep
+# Load: the browser does one search/view/download at a time. Past MAX_QUEUE requests waiting
+# for it, new ones get 429 "busy" at once instead of waiting minutes (the agent's own calls
+# are exempt). Identical searches within SEARCH_CACHE_SECONDS are answered from memory.
+MAX_QUEUE = _int("MAX_QUEUE", 10)
+SEARCH_CACHE_SECONDS = _int("SEARCH_CACHE_SECONDS", 300)  # 0 = no cache
+MAX_AGENT_QUEUE = _int("MAX_AGENT_QUEUE", 20)  # agent jobs waiting to start; 0 = no limit
+
+FILE_TTL_HOURS =_int("FILE_TTL_HOURS", 24)  # downloaded files are deleted after this; 0 = keep
 LINK_TTL_HOURS = _int("LINK_TTL_HOURS", 24)  # lifetime of signed file links
 DOWNLOAD_TIMEOUT_SECONDS = _int("DOWNLOAD_TIMEOUT_SECONDS", 1800)
 BROWSER_IDLE_MINUTES = _int("BROWSER_IDLE_MINUTES", 10)  # close Chromium when unused, to free RAM

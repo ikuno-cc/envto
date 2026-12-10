@@ -13,6 +13,7 @@ import asyncio
 import logging
 import re
 import time
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import quote, quote_plus, unquote, urlparse
@@ -225,6 +226,14 @@ class DownloadFailed(Exception):
     pass
 
 
+class Busy(Exception):
+    """Too many requests are already waiting for the browser."""
+
+    def __init__(self, waiting: int, retry_after: int) -> None:
+        super().__init__(f"The service is busy ({waiting} requests waiting); try again in about {retry_after} seconds")
+        self.retry_after = retry_after
+
+
 class SearchFailed(Exception):
     """The search page loaded but showed no items, so it wasn't a real results page."""
 
@@ -271,6 +280,31 @@ class EnvatoBrowser:
         # Envato redirects this account to app.envato.com (its newer site). Remembered across
         # restarts so the first search after a redeploy doesn't pay for the redirect.
         self.on_app = (config.DATA_DIR / "uses-app-envato").exists()
+        self.waiting = 0  # requests waiting for the browser (not counting the one using it)
+        self._avg_seconds = 10.0  # running average of one browser job, for "retry in N s"
+        self._search_cache: dict[tuple, tuple[float, list[dict]]] = {}
+        self._inflight: dict[tuple, dict] = {}
+
+    def retry_after(self) -> int:
+        """Rough seconds until a new request would get the browser."""
+        return max(5, int((self.waiting + 1) * self._avg_seconds))
+
+    @asynccontextmanager
+    async def _slot(self, limit: bool = True):
+        """Take the browser, waiting in line. With limit, a full line raises Busy at once."""
+        if limit and config.MAX_QUEUE > 0 and self.waiting >= config.MAX_QUEUE:
+            raise Busy(self.waiting, self.retry_after())
+        self.waiting += 1
+        try:
+            await self.lock.acquire()  # a request that goes away while waiting leaves the line here
+        finally:
+            self.waiting -= 1
+        started = time.monotonic()
+        try:
+            yield
+        finally:
+            self._avg_seconds = 0.7 * self._avg_seconds + 0.3 * (time.monotonic() - started)
+            self.lock.release()
 
     # ---- lifecycle ----------------------------------------------------------------
 
@@ -349,7 +383,7 @@ class EnvatoBrowser:
     async def is_logged_in(self, force: bool = False) -> bool:
         if not force and self._login_cache and time.monotonic() - self._login_cache[0] < 300:
             return self._login_cache[1]
-        async with self.lock:
+        async with self._slot(limit=False):  # a quick, rare check: never turned away
             await self.ensure_started()
             page = await self.context.new_page()
             try:
@@ -465,13 +499,46 @@ class EnvatoBrowser:
             url = f"{APP_BASE}/search?itemType={'stock-video' if category == 'video' else category}&term={term}"
         return url + (f"&page={page_no}" if page_no > 1 else "")
 
-    async def search(self, query: str, category: str = "all", page_no: int = 1) -> list[dict]:
+    async def search_cached(self, query: str, category: str = "all", page_no: int = 1,
+                            limit: bool = True) -> list[dict]:
+        """search(), answered from memory for a few minutes, with identical searches that are
+        running at the same time sharing one browser run. The run is dropped when every
+        request waiting for it has gone away."""
+        key = (" ".join(query.lower().split()), category, page_no)
+        now = time.monotonic()
+        hit = self._search_cache.get(key)
+        if hit and hit[0] > now:
+            return hit[1]
+        entry = self._inflight.get(key)
+        if entry is None:
+            task = asyncio.create_task(self.search(query, category, page_no, limit=limit))
+            entry = self._inflight[key] = {"task": task, "users": 0}
+
+            def finished(t: asyncio.Task, key=key, entry=entry) -> None:
+                if self._inflight.get(key) is entry:
+                    del self._inflight[key]
+                if t.cancelled() or t.exception() is not None or config.SEARCH_CACHE_SECONDS <= 0:
+                    return
+                self._search_cache[key] = (time.monotonic() + config.SEARCH_CACHE_SECONDS, t.result())
+                while len(self._search_cache) > 200:  # forget the oldest
+                    del self._search_cache[next(iter(self._search_cache))]
+
+            task.add_done_callback(finished)
+        entry["users"] += 1
+        try:
+            return await asyncio.shield(entry["task"])
+        finally:
+            entry["users"] -= 1
+            if entry["users"] == 0 and not entry["task"].done():
+                entry["task"].cancel()  # everyone who wanted it has gone
+
+    async def search(self, query: str, category: str = "all", page_no: int = 1, limit: bool = True) -> list[dict]:
         slug = quote(re.sub(r"\s+", "-", query.strip().lower()), safe="-")
         url = f"{config.ENVATO_BASE}/{CATEGORIES[category]}/{slug}"
         if page_no > 1:
             url += f"/pg-{page_no}"
         app_url = self._app_search_url(query, category, page_no)
-        async with self.lock:
+        async with self._slot(limit):
             await self.ensure_started()
             page = await self.context.new_page()
             try:
@@ -501,9 +568,9 @@ class EnvatoBrowser:
 
     # ---- item details ------------------------------------------------------------
 
-    async def inspect(self, item_url: str) -> dict:
+    async def inspect(self, item_url: str, limit: bool = True) -> dict:
         """Details of one item for review: text info, preview media URLs and a screenshot."""
-        async with self.lock:
+        async with self._slot(limit):
             await self.ensure_started()
             page = await self.context.new_page()
             try:
@@ -528,14 +595,20 @@ class EnvatoBrowser:
 
     # ---- download -----------------------------------------------------------------
 
-    async def download(self, item_id: str, item_url: str, project_name: str) -> dict:
-        """Download one item into FILES_DIR/<item_id>/ and return its metadata."""
-        async with self.lock:
+    async def download(self, item_id: str, item_url: str, project_name: str, limit: bool = True,
+                       started: asyncio.Event | None = None) -> dict:
+        """Download one item into FILES_DIR/<item_id>/ and return its metadata.
+
+        `started` is set once it's past the queue and pacing, when the site is about to be used:
+        a download that has started isn't cancelled (it may already be licensed)."""
+        async with self._slot(limit):
             wait = store.wait_seconds()
             if wait:
                 await asyncio.sleep(wait)
             store.check_quota()
             await self.ensure_started()
+            if started is not None:
+                started.set()
             store.mark_download_started()
             try:
                 return await self._download(item_id, item_url, project_name)

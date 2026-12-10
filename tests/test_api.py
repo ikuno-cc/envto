@@ -17,7 +17,9 @@ class FakeBrowser:
         import asyncio
         self.lock = asyncio.Lock()
 
-    async def download(self, item_id, item_url, project_name):
+    async def download(self, item_id, item_url, project_name, limit=True, started=None):
+        if started is not None:
+            started.set()
         self.calls.append((item_id, item_url, project_name))
         if self.error:
             raise self.error
@@ -29,8 +31,13 @@ class FakeBrowser:
         store.save_meta(meta)
         return meta
 
-    async def search(self, q, category, page):
+    async def search(self, q, category, page, limit=True):
         return [{"id": "ABC1234", "url": "https://elements.envato.com/x-ABC1234", "title": q, "thumbnail": None}]
+
+    async def search_cached(self, q, category, page, limit=True):
+        if self.error:
+            raise self.error
+        return await self.search(q, category, page, limit)
 
     async def is_logged_in(self, force=False):
         return True
@@ -130,3 +137,12 @@ def test_files_list_and_delete(client):
     assert client.delete("/api/files/ABCD123").status_code == 200
     assert client.get("/api/files").json() == []
     assert client.delete("/api/files/..").status_code == 404
+
+
+def test_busy_returns_429_with_retry_after(client, fake):
+    from app.browser import Busy
+    fake.error = Busy(10, 120)
+    r = client.get("/api/search", params={"q": "city"}, headers={"X-API-Key": config.API_KEY} if config.API_KEY else {})
+    assert r.status_code == 429
+    assert r.headers["retry-after"] == "120"
+    assert "busy" in r.json()["detail"]

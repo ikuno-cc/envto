@@ -14,7 +14,7 @@ from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from pydantic import BaseModel, Field
 
 from app import agent, config, media, store
-from app.browser import CATEGORIES, DownloadFailed, EnvatoBrowser, NotLoggedIn, SearchFailed
+from app.browser import CATEGORIES, Busy, DownloadFailed, EnvatoBrowser, NotLoggedIn, SearchFailed
 from app.remote_browser import IDLE_TIMEOUT, ViewerManager
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -85,6 +85,35 @@ def require_ui_auth(creds: HTTPBasicCredentials | None = Depends(_basic)) -> Non
         raise HTTPException(401, "Unauthorized", headers={"WWW-Authenticate": "Basic"})
 
 
+def _internal(request: Request) -> bool:
+    """The review agent's own calls: it runs one job at a time, so it's never turned away."""
+    key = request.headers.get("x-api-key", "")
+    return _eq(key, agent.INTERNAL_KEY)
+
+
+def _busy(e: Busy) -> HTTPException:
+    return HTTPException(429, str(e), headers={"Retry-After": str(e.retry_after)})
+
+
+async def _unless_gone(request: Request, coro, started: asyncio.Event | None = None):
+    """Run coro, cancelling it if the caller disconnects, so abandoned requests don't hold up
+    the line. With `started`, only cancel while it hasn't started (a download in progress
+    is finished either way)."""
+    task = asyncio.ensure_future(coro)
+    try:
+        while True:
+            done, _ = await asyncio.wait({task}, timeout=1)
+            if done:
+                return task.result()
+            if (started is None or not started.is_set()) and await request.is_disconnected():
+                task.cancel()
+                log.info("Caller went away; dropped %s", request.url.path)
+                raise HTTPException(499, "Client closed the request")
+    finally:
+        if not task.done() and (started is None or not started.is_set()):
+            task.cancel()
+
+
 def _base_url(request: Request) -> str:
     return config.PUBLIC_BASE_URL or str(request.base_url).rstrip("/")
 
@@ -147,11 +176,16 @@ async def status(check: bool = False):
 
 
 @app.get("/api/search", dependencies=[Depends(require_auth)])
-async def search(q: str = Query(min_length=1, max_length=120), type: str = "all", page: int = Query(1, ge=1, le=50)):
+async def search(request: Request, q: str = Query(min_length=1, max_length=120), type: str = "all",
+                 page: int = Query(1, ge=1, le=50)):
     if type not in CATEGORIES:
         raise HTTPException(422, f"type must be one of: {', '.join(CATEGORIES)}")
     try:
-        items = await browser.search(q, type, page)
+        items = await _unless_gone(request, browser.search_cached(q, type, page, limit=not _internal(request)))
+    except Busy as e:
+        raise _busy(e)
+    except HTTPException:
+        raise
     except SearchFailed as e:
         raise HTTPException(502, f"Search failed: {e}")
     except Exception as e:
@@ -166,7 +200,7 @@ class DownloadIn(BaseModel):
     force: bool = Field(False, description="Download again even if the file is already stored")
 
 
-async def _do_download(body: DownloadIn) -> tuple[dict, bool]:
+async def _do_download(body: DownloadIn, request: Request) -> tuple[dict, bool]:
     try:
         item_id, item_url = store.parse_item_url(body.url)
     except store.InvalidItem as e:
@@ -176,8 +210,13 @@ async def _do_download(body: DownloadIn) -> tuple[dict, bool]:
         if meta:
             return meta, True
     project = body.project_name.strip() or config.DEFAULT_PROJECT_NAME
+    started = asyncio.Event()
     try:
-        meta = await browser.download(item_id, item_url, project)
+        meta = await _unless_gone(request, browser.download(item_id, item_url, project,
+                                                            limit=not _internal(request), started=started),
+                                  started=started)
+    except Busy as e:
+        raise _busy(e)
     except NotLoggedIn:
         raise HTTPException(409, "Not signed in to Envato Elements. Open the dashboard and sign in.")
     except store.Throttled as e:
@@ -192,7 +231,7 @@ async def _do_download(body: DownloadIn) -> tuple[dict, bool]:
 @app.post("/api/download", dependencies=[Depends(require_auth)])
 async def download(body: DownloadIn, request: Request, response: str = Query("json", pattern="^(json|file)$")):
     """Download an item. response=json returns a signed file link; response=file streams the file."""
-    meta, was_cached = await _do_download(body)
+    meta, was_cached = await _do_download(body, request)
     if response == "file":
         return FileResponse(store.item_dir(meta["item_id"]) / meta["filename"], filename=meta["filename"])
     return {**_with_link(meta, request), "cached": was_cached}
@@ -224,14 +263,18 @@ def last_failure():
 
 
 @app.get("/api/item", dependencies=[Depends(require_auth)])
-async def item(url: str = Query(min_length=10, max_length=500)):
+async def item(request: Request, url: str = Query(min_length=10, max_length=500)):
     """Item details for review: page text, preview media URLs and images (base64 JPEG)."""
     try:
         item_id, item_url = store.parse_item_url(url)
     except store.InvalidItem as e:
         raise HTTPException(422, str(e))
     try:
-        info = await browser.inspect(item_url)
+        info = await _unless_gone(request, browser.inspect(item_url, limit=not _internal(request)))
+    except Busy as e:
+        raise _busy(e)
+    except HTTPException:
+        raise
     except Exception as e:
         log.warning("Opening %s failed: %s", item_url, e)
         raise HTTPException(502, "Couldn't open that item just now; try again")
@@ -281,6 +324,10 @@ async def agent_run(body: AgentIn, request: Request):
     """Ask the review agent to find, check and download the best match for a brief."""
     if body.category not in CATEGORIES:
         raise HTTPException(422, f"category must be one of: {', '.join(CATEGORIES)}")
+    queued = agents.queued()
+    if config.MAX_AGENT_QUEUE > 0 and queued >= config.MAX_AGENT_QUEUE:
+        raise HTTPException(429, f"The agent is busy ({queued} jobs waiting); try again later",
+                            headers={"Retry-After": "300"})
     job = agents.submit(body.brief, body.category, body.project_name.strip() or config.DEFAULT_PROJECT_NAME,
                         body.download)
     if body.wait:

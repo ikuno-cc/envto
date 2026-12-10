@@ -150,6 +150,10 @@ class AgentJobs:
 
     # ---- running ----------------------------------------------------------------------
 
+    def queued(self) -> int:
+        """Jobs waiting to start (the running one isn't counted)."""
+        return sum(1 for j in self.jobs.values() if j["status"] == "queued" and j["id"] in self.tasks)
+
     def submit(self, brief: str, category: str, project_name: str, download: bool = True) -> dict:
         job_id = secrets.token_hex(8)
         job = {
