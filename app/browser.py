@@ -149,20 +149,23 @@ MENU_TOGGLE_JS = r"""
 () => {
   document.querySelectorAll('[data-envdl-menu]').forEach(x => x.removeAttribute('data-envdl-menu'));
   const main = document.querySelector('[data-envdl-pick]');
-  if (!main) return false;
+  if (!main) return { found: false, html: '' };
   const mr = main.getBoundingClientRect();
-  let c = main.parentElement;
-  for (let depth = 0; c && depth < 3; c = c.parentElement, depth++) {
-    for (const b of c.querySelectorAll('button, [role="button"]')) {
-      if (b === main || main.contains(b) || b.contains(main) || (b.innerText || '').trim()) continue;
+  let c = main.parentElement, found = null, html = '';
+  for (let depth = 0; c && depth < 4 && !found; c = c.parentElement, depth++) {
+    html = c.outerHTML;
+    const cands = [...c.querySelectorAll('button, [role="button"], [aria-haspopup]')].filter(b => {
+      if (b === main || main.contains(b) || b.contains(main)) return false;
+      if (/^\s*download\b/i.test(b.innerText || '')) return false;
       const r = b.getBoundingClientRect();
-      if (r.width < 1 || r.width > 80 || r.left < mr.right - 5) continue;
-      if (Math.abs((r.top + r.height / 2) - (mr.top + mr.height / 2)) > 10) continue;
-      b.setAttribute('data-envdl-menu', '1');
-      return true;
-    }
+      return r.width >= 1 && r.width <= 80 && r.left >= mr.right - 5 &&
+             Math.abs((r.top + r.height / 2) - (mr.top + mr.height / 2)) <= 12;
+    });
+    cands.sort((a, b) => (b.hasAttribute('aria-haspopup') - a.hasAttribute('aria-haspopup')));
+    found = cands[0] || null;
   }
-  return false;
+  if (found) found.setAttribute('data-envdl-menu', '1');
+  return { found: !!found, html: html.replace(/<svg[\s\S]*?<\/svg>/g, '<svg/>').slice(0, 3000) };
 }
 """
 
@@ -178,6 +181,8 @@ VIDEO_SECONDS_JS = r"""
 }
 """
 
+# A size option's own text, e.g. "1080P (1920 x 1080 / 9.3 MB)".
+SIZE_OPTION_TEXT_RE = re.compile(r"^\s*\S+\s*\(\s*\d+\s*x\s*\d+\s*/\s*[\d.,]+\s*[KMGT]B\s*\)\s*$", re.I)
 SIZE_RE = re.compile(r"([\d.,]+)\s*([KMGT])B\b", re.I)
 
 
@@ -786,7 +791,7 @@ class EnvatoBrowser:
             _BLOCKING["paused"] += 1
             clicked["at"] = time.monotonic()
             # Choosing a size from the list starts the download; with no list, the button does.
-            quality = await self._pick_size(page, size) if size in ("smallest", "largest") else None
+            quality = await self._pick_size(page, size, note) if size in ("smallest", "largest") else None
             if quality is None:
                 await button.click()
             else:
@@ -843,6 +848,13 @@ class EnvatoBrowser:
             "downloaded_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         }
         store.save_meta(meta)
+        try:
+            config.DEBUG_DIR.mkdir(parents=True, exist_ok=True)
+            (config.DEBUG_DIR / "last-download.txt").write_text(
+                f"{meta['downloaded_at']} item={item_id} file={filename}\n"
+                + "".join(line + "\n" for line in trace), encoding="utf-8")
+        except Exception:
+            pass
         store.log_download({"at": meta["downloaded_at"], "item_id": item_id, "item_url": item_url,
                             "project_name": project_name, "filename": filename, "size": meta["size"]})
         self._login_cache = (time.monotonic(), True)
@@ -879,26 +891,50 @@ class EnvatoBrowser:
         m = re.fullmatch(r"(\d+)\s+seconds?", text or "", re.I)
         return int(m.group(1)) if m else None
 
-    async def _pick_size(self, page, size: str) -> str | None:
+    async def _pick_size(self, page, size: str, note=lambda line: None) -> str | None:
         """Open the Download button's list of sizes, if it has one, and click the smallest (or
         largest) option, which starts the download. Returns the option's text, or None when
         there's no list to choose from (then the Download button itself is clicked)."""
         try:
-            if not await page.evaluate(MENU_TOGGLE_JS):
-                return None
-        except Exception:
+            probe = await page.evaluate(MENU_TOGGLE_JS)
+        except Exception as e:
+            note(f"size list: couldn't look for it ({e})")
+            return None
+        note(f"size list: arrow {'found' if probe.get('found') else 'not found'}; around the button: "
+             f"{probe.get('html', '')}")
+        if not probe.get("found"):
             return None
         toggle = page.locator("[data-envdl-menu]").first
         options = page.locator('[role="menuitem"], [role="menuitemradio"], [role="menuitemcheckbox"], '
-                               '[role="option"]').filter(has_text=SIZE_RE)
-        for _ in range(3):  # the page may not react to the first click while it's still loading
+                               '[role="option"]').filter(has_text=SIZE_RE).or_(
+            page.get_by_text(SIZE_OPTION_TEXT_RE))
+
+        async def shown() -> bool:
             try:
-                await toggle.click(timeout=5000)
-                await options.first.wait_for(state="visible", timeout=3000)
-                break
+                await options.first.wait_for(state="visible", timeout=2500)
+                return True
             except Exception:
+                return False
+
+        # Menus like this one open on a key press or a pointer press; a plain click doesn't
+        # always register, so try the keyboard first.
+        opened = False
+        for how in ("Enter", "ArrowDown", "click", "Space", "click"):
+            try:
+                if how == "click":
+                    await toggle.click(timeout=5000)
+                else:
+                    await toggle.focus(timeout=5000)
+                    await page.keyboard.press(how)
+            except Exception as e:
+                note(f"size list: {how} failed ({str(e).splitlines()[0][:150]})")
                 continue
-        else:
+            if await shown():
+                note(f"size list: opened with {how}")
+                opened = True
+                break
+        if not opened:
+            note("size list: didn't open")
             return None
         choices = []
         for i in range(await options.count()):
@@ -911,6 +947,7 @@ class EnvatoBrowser:
             mb = option_megabytes(text)
             if mb is not None:
                 choices.append((mb, i, text))
+        note(f"size list: options {[c[2] for c in choices]}")
         if not choices:
             await page.keyboard.press("Escape")
             return None

@@ -272,12 +272,15 @@ def last_failure():
     return FileResponse(f, headers={"Cache-Control": "no-store"})
 
 
-@app.get("/api/debug/last-failure.txt", dependencies=[Depends(require_auth)])
-def last_failure_text():
-    """What the page did after the Download click in the last failed download."""
-    f = config.DEBUG_DIR / "last-failure.txt"
+@app.get("/api/debug/{name}.txt", dependencies=[Depends(require_auth)])
+def debug_text(name: str):
+    """What the page did around the Download click: last-failure.txt for the last failed
+    download, last-download.txt for the last one that worked."""
+    if name not in ("last-failure", "last-download"):
+        raise HTTPException(404, "Not found")
+    f = config.DEBUG_DIR / f"{name}.txt"
     if not f.exists():
-        raise HTTPException(404, "No failures recorded")
+        raise HTTPException(404, "Nothing recorded yet")
     return PlainTextResponse(f.read_text(encoding="utf-8"), headers={"Cache-Control": "no-store"})
 
 
