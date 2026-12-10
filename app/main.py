@@ -323,8 +323,9 @@ async def login_ws(ws: WebSocket, token: str = ""):
         try:
             v = await viewers.open()
         except Exception as e:
-            log.warning("Opening sign-in window failed: %s", e)
-            await ws.send_json({"type": "error", "message": "Couldn't open the sign-in window; try again"})
+            log.exception("Opening sign-in window failed: %s", e)
+            reason = (str(e).strip().splitlines() or [type(e).__name__])[0][:200]
+            await ws.send_json({"type": "error", "message": f"Couldn't open the sign-in window: {reason}"})
             await ws.close()
             return
         await ws.send_json({"type": "ready", "width": 1280, "height": 800})

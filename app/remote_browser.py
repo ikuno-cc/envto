@@ -6,13 +6,16 @@ server's IP and browser, which a login made on your own PC wouldn't be.
 """
 import asyncio
 import base64
+import logging
 import secrets
 import time
 
 from app import config
 from app.browser import EnvatoBrowser
 
-VIEWPORT = {"width": 1280, "height": 800}
+log = logging.getLogger("envato")
+
+VIEWPORT ={"width": 1280, "height": 800}
 IDLE_TIMEOUT = 15 * 60
 TOKEN_TTL = 60
 START_URL = f"{config.ENVATO_BASE}/sign-in"
@@ -32,14 +35,24 @@ class Viewer:
         self.browser.viewers += 1
         self._counted = True
         try:
+            try:
+                self.page = await self.browser.context.new_page()
+            except Exception as e:
+                # The browser died since it was started (crash, OOM...): start a fresh one.
+                log.warning("Opening a tab failed (%s); restarting the browser", e)
+                await self.browser.restart()
+                self.page = await self.browser.context.new_page()
             ctx = self.browser.context
-            self.page = await ctx.new_page()
             await self.page.set_viewport_size(VIEWPORT)
             self.cdp = await ctx.new_cdp_session(self.page)
             self.cdp.on("Page.screencastFrame", self._on_frame)
             await self.cdp.send("Page.startScreencast", {
                 "format": "jpeg", "quality": 60, "maxWidth": VIEWPORT["width"], "maxHeight": VIEWPORT["height"]})
-            await self.page.goto(START_URL, wait_until="domcontentloaded")
+            try:
+                await self.page.goto(START_URL, wait_until="domcontentloaded", timeout=60000)
+            except Exception as e:
+                # The tab is open and streaming; a slow or stuck page load shouldn't close it.
+                log.warning("Loading the sign-in page failed: %s", e)
         except Exception:
             await self.close()
             raise

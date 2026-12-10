@@ -242,6 +242,12 @@ class EnvatoBrowser:
                 log.warning("Closing browser failed: %s", e)
             log.info("Browser closed")
 
+    async def restart(self) -> None:
+        """Throw away the current browser (e.g. after it crashed) and start a fresh one."""
+        log.warning("Restarting the browser")
+        await self.close()
+        await self.ensure_started()
+
     async def close_if_idle(self) -> None:
         idle = time.monotonic() - self.last_used
         if (self.session is not None and self.viewers == 0 and not self.lock.locked()
