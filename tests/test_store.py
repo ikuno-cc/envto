@@ -24,6 +24,9 @@ def test_parse_app_item_url():
     assert got_id == uid
     assert canonical == f"https://app.envato.com/search/stock-video/{uid}"
     assert store.item_dir(uid).name == uid
+    # links on the all-categories results page carry an extra "all/" segment
+    assert store.parse_item_url(f"https://app.envato.com/search/all/photos/{uid}?term=x") == \
+        (uid, f"https://app.envato.com/search/photos/{uid}")
 
 
 @pytest.mark.parametrize("url", [

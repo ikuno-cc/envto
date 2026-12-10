@@ -15,7 +15,7 @@ import re
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from urllib.parse import quote, unquote, urlparse
+from urllib.parse import quote, quote_plus, unquote, urlparse
 
 import httpx
 
@@ -25,6 +25,7 @@ log = logging.getLogger("envato")
 
 CONFIRM_BTN_RE = re.compile(r"(add|licen[cs]e|create)\b.*\bdownload|^\s*download\s*$|^\s*add\s*(&|and)?\s*download", re.I)
 LOGIN_HOSTS = ("account.envato.com",)
+APP_BASE = "https://app.envato.com"
 
 # Search categories: the API value maps to the site's path segment.
 CATEGORIES = {
@@ -73,8 +74,16 @@ SEARCH_JS = r"""
   }
   // Envato's newer app (signed-in accounts are redirected there): cards link to
   // /search/<type>/<uuid> and carry the title in data attributes.
-  const appRe = /^https:\/\/app\.envato\.com\/search\/([a-z0-9-]+)\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\/?(?:[?#].*)?$/;
-  for (const a of document.querySelectorAll('a[href*="/search/"]')) {
+  const appRe = /^https:\/\/app\.envato\.com\/search\/(?:all\/)?([a-z0-9-]+)\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\/?(?:[?#].*)?$/;
+  // On a category search, cards marked as search results are the results; other rows
+  // (recommendations, recently viewed) are not. The all-categories page marks none.
+  let appLinks = [...document.querySelectorAll('a[href*="/search/"]')];
+  const marked = document.querySelectorAll('a[data-analytics-context-detail="search-results"]');
+  if (marked.length) {
+    const ids = new Set([...marked].map(a => a.getAttribute('data-analytics-item_id')));
+    appLinks = appLinks.filter(a => { const m = a.href.match(appRe); return m && ids.has(m[2]); });
+  }
+  for (const a of appLinks) {
     const m = a.href.match(appRe);
     if (!m || seen.has(m[2])) continue;
     const card = a.parentElement && a.parentElement.parentElement || a;
@@ -100,7 +109,7 @@ PICK_DOWNLOAD_JS = r"""
 (itemId) => {
   document.querySelectorAll('[data-envdl-pick]').forEach(x => x.removeAttribute('data-envdl-pick'));
   // Classic item links end in -<ID>; the newer app's are /search/<type>/<uuid>.
-  const isItemLink = a => /-[A-Z0-9]{6,10}\/?$/.test(a.pathname) || /^\/search\/[a-z0-9-]+\/[0-9a-f-]{36}\/?$/.test(a.pathname);
+  const isItemLink = a => /-[A-Z0-9]{6,10}\/?$/.test(a.pathname) || /^\/search\/(all\/)?[a-z0-9-]+\/[0-9a-f-]{36}\/?$/.test(a.pathname);
   const cands = [];
   for (const e of document.querySelectorAll('button, a, [role="button"]')) {
     const text = (e.innerText || '').trim();
@@ -239,6 +248,7 @@ class EnvatoBrowser:
         self.last_used = time.monotonic()
         self.viewers = 0  # open interactive login viewers; the browser isn't idled while > 0
         self._login_cache: tuple[float, bool] | None = None
+        self.on_app = False  # Envato redirects this account to app.envato.com (its newer site)
 
     # ---- lifecycle ----------------------------------------------------------------
 
@@ -393,16 +403,33 @@ class EnvatoBrowser:
 
     # ---- search -------------------------------------------------------------------
 
+    @staticmethod
+    def _app_search_url(query: str, category: str, page_no: int) -> str:
+        """Search URL on Envato's newer app, where signed-in accounts are redirected."""
+        term = quote_plus(query.strip())
+        if category == "all":
+            url = f"{APP_BASE}/search/all?term={term}"
+        else:
+            url = f"{APP_BASE}/search?itemType={'stock-video' if category == 'video' else category}&term={term}"
+        return url + (f"&page={page_no}" if page_no > 1 else "")
+
     async def search(self, query: str, category: str = "all", page_no: int = 1) -> list[dict]:
         slug = quote(re.sub(r"\s+", "-", query.strip().lower()), safe="-")
         url = f"{config.ENVATO_BASE}/{CATEGORIES[category]}/{slug}"
         if page_no > 1:
             url += f"/pg-{page_no}"
+        app_url = self._app_search_url(query, category, page_no)
         async with self.lock:
             await self.ensure_started()
             page = await self.context.new_page()
             try:
-                await self._open(page, url)
+                await self._open(page, app_url if self.on_app else url)
+                if not self.on_app and urlparse(page.url).hostname == "app.envato.com":
+                    # Envato moved this account to its newer app. Its redirect drops the search
+                    # term for some categories, so search there directly from now on.
+                    log.info("Account uses app.envato.com; searching there")
+                    self.on_app = True
+                    await self._open(page, app_url)
                 try:
                     await page.wait_for_load_state("networkidle", timeout=8000)
                 except Exception:
@@ -516,6 +543,9 @@ class EnvatoBrowser:
                     break
                 if "url" in sniffed and time.monotonic() - sniffed["at"] > 10:
                     break  # the site handed out a file URL but the browser didn't start a download
+                if await self._shows_paywall(page):
+                    raise DownloadFailed("Envato asked to subscribe: the signed-in account doesn't have an "
+                                         "active Elements subscription")
                 if dialog_attempts < 4 and await self._handle_licence_dialog(page, project_name):
                     dialog_attempts += 1
                 await asyncio.wait([got_download], timeout=1.5)
@@ -579,6 +609,19 @@ class EnvatoBrowser:
                 return page.locator("[data-envdl-pick]").first, False
             await page.wait_for_timeout(1000)
         return None, bool(result.get("subscribe"))
+
+    @staticmethod
+    async def _shows_paywall(page) -> bool:
+        """True when clicking Download opened a "Subscribe to download" / "Choose your plan" prompt."""
+        for loc in (page.get_by_text(re.compile(r"^\s*subscribe to download\s*$", re.I)),
+                    page.get_by_role("button", name=re.compile(r"^\s*choose your plan\s*$", re.I)),
+                    page.get_by_role("link", name=re.compile(r"^\s*choose your plan\s*$", re.I))):
+            try:
+                if await loc.first.is_visible(timeout=200):
+                    return True
+            except Exception:
+                pass
+        return False
 
     async def _handle_licence_dialog(self, page, project_name: str) -> bool:
         """Fill in and confirm Envato's "which project is this for?" dialog. True if it acted."""

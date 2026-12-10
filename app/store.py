@@ -15,7 +15,7 @@ from app import config
 
 ITEM_URL_RE = re.compile(r"-([A-Z0-9]{6,10})/?$")
 # Envato's newer app (app.envato.com, where signed-in accounts are sent) names items by UUID.
-APP_ITEM_URL_RE = re.compile(r"^/search/([a-z0-9-]+)/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/?$")
+APP_ITEM_URL_RE = re.compile(r"^/search/(?:all/)?([a-z0-9-]+)/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/?$")
 ITEM_ID_RE = re.compile(r"^([A-Z0-9]{6,10}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$")
 SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._ -]+")
 
